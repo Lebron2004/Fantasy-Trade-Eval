@@ -381,7 +381,7 @@ function openTeam(code){
 // the likeliest same-game parlay of k legs: the most likely props in the game, one per player first
 // (two props on one player lean on each other the most), then players' second props if k needs more
 function sgpPick(cands, k){
-  const sorted = [...cands].sort((a, b) => b.p - a.p), legs = [], who = new Set();
+  const sorted = [...cands].sort((a, b) => appFirst(b) - appFirst(a)), legs = [], who = new Set();
   for (const c of sorted){ if (legs.length >= k) break; if (!who.has(c.pid)){ legs.push(c); who.add(c.pid); } }
   for (const c of sorted){ if (legs.length >= k) break; if (!legs.includes(c)) legs.push(c); }
   return {p: legs.reduce((x, c) => x * c.p, 1), legs};
@@ -420,10 +420,10 @@ function teamPanel(sp, code, ng, data){
   box.append(el("div", {class:"bar-row", style:"justify-content:space-between"},
       el("h2", {text: matchTitle(sp, code, ng)}),
       el("button", {class:"btn tiny", text:"Close", onclick: () => { team = null; history.replaceState(null, "", `#sp=${sp}`); render(); }})),
-    appsPicker(() => box.replaceWith(teamPanel(sp, code, ng, data))) || "",
+    appsPicker(() => box.replaceWith(teamPanel(sp, code, ng, data))),
     el("p", {class:"sub", text:`${ng.week != null ? `Week ${ng.week}, ` : ""}${whenText(ng)}${ng.event ? `, ${ng.event}` : ""}. ${sp === "ufc" ? "" : `${teamName(sp, code, true)} ${vsAt(ng.home)} ${teamName(sp, ng.opp, true)}.`}`}));
   const g = data && data.teams && data.games[data.teams[code]];
-  const cands = g ? g.legs : [];
+  const cands = g ? appProps(sp, g.legs) : [];
   if (cands.length < 2){
     box.append(el("p", {class:"empty", style:"margin:0", text: !data
       ? "Same-game picks aren't built yet. They appear after the next daily update."
@@ -437,9 +437,9 @@ function teamPanel(sp, code, ng, data){
     parlayLegs > maxLegs ? el("p", {class:"sub", text:`The model has ${maxLegs} props it can price in this ${unit}, so ${maxLegs} legs is the most.`}) : "",
     sgpCard(k, best.p, best.legs.map(c => el("li", {},
         el("button", {class:"linkish", text:c.name, onclick: () => openPick(c)}),
-        el("span", {text:` ${pickText(c, sp)}`}), el("small", {text:` ${sp === "ufc" ? "" : teamName(sp, c.team, true) + ", "}${pct(c.p)}`}))),
-      `Each leg is the trained model's chance at the line nearest the player's recent average.`,
-      () => checkParlay(best.legs, sp), parlayBooks(propLegs(best.legs, sp), true)),
+        el("span", {text:` ${appWords(pickText(c, sp))}`}), el("small", {text:` ${sp === "ufc" ? "" : teamName(sp, c.team, true) + ", "}${pct(c.p)}${notOnApp(c)}`}))),
+      myApp && odds ? `Each leg is the trained model's chance at ${poss(bookName(myApp))} line where it has posted the prop, else at the line nearest the player's recent average.` : `Each leg is the trained model's chance at the line nearest the player's recent average.`,
+      () => checkParlay(best.legs, sp), myApp ? appParlay(appPropLegs(best.legs, sp), true) : parlayBooks(propLegs(best.legs, sp), true)),
     el("p", {class:"sub", text: SGP_NOTE}));
   // every prop the model likes in the game, one card a team
   const top = new Map();
@@ -457,10 +457,18 @@ function teamPanel(sp, code, ng, data){
 // day's picks, with the trained model's chance at that book's own line. Only books that post a player's prop list him.
 let odds = null, oddsP = null;
 const loadOdds = () => oddsP || (oddsP = getJSON("data/props/odds.json").then(d => (odds = d)).catch(() => (odds = null)));
-const bookName = k => (odds && odds.books && odds.books[k]) || k;
+// the apps people bet on, by The Odds API's keys (names from the feed win when it has them)
+const APPS = [["fanduel","FanDuel"],["draftkings","DraftKings"],["betmgm","BetMGM"],["williamhill_us","Caesars"],["espnbet","ESPN BET"],
+  ["fanatics","Fanatics"],["betrivers","BetRivers"],["hardrockbet","Hard Rock Bet"],["bovada","Bovada"],["betonlineag","BetOnline"],["fliff","Fliff"],
+  ["prizepicks","PrizePicks"],["underdog","Underdog"],["pick6","DK Pick6"]];
+const APP_NAMES = Object.fromEntries(APPS);
+const bookName = k => (odds && odds.books && odds.books[k]) || APP_NAMES[k] || k;
+// "Your app": the one app you bet on. Parlays are built from the bets it has posted, at its lines and prices.
+let myApp = store.get("tradescale:my-app") || null;
+function setMyApp(k){ myApp = k || null; store.set("tradescale:my-app", myApp || ""); }
 // "My apps": the books you can bet on (by state or by account); every book until you pick
 const myBooks = () => { const m = store.get("tradescale:my-books"); return Array.isArray(m) && m.length ? m : null; };
-const usableBook = k => { const m = myBooks(); return !m || m.includes(k); };
+const usableBook = k => { const m = myBooks(); return k === myApp || !m || m.includes(k); };
 // pick'em apps: real lines, but payouts depend on the entry, so they're listed apart and never ranked by price
 const DFS = new Set(["prizepicks", "underdog", "pick6", "betr_us_dfs"]);
 const DFS_WORDS = {prizepicks:["More","Less"], underdog:["Higher","Lower"], pick6:["More","Less"]};
@@ -487,7 +495,7 @@ function propOffers(sp, c){
   if (!rows) return [];
   const over = c.side !== "under";
   return rankOffers(rows.map(([b, line, o, u, pO, lo, lu]) => {
-    const p = pO != null ? (over ? pO : 1 - pO) : line === c.line ? c.p : null;
+    const p = line === c.line && c.p != null ? c.p : pO != null ? atBookLine(c, over ? pO : 1 - pO) : null;
     return {b, line, price: over ? o : u, p, link: over ? lo : lu};
   }));
 }
@@ -521,9 +529,11 @@ const openBtn = (o, label) => o && o.link ? el("a", {class:"btn tiny", href:o.li
 // copyAt(line) what the copy button copies, short(line) the line alone when an app's line differs from the best one's
 function booksLine(offers, textAt, copyAt, short){
   if (!offers.length) return null;
+  const mine = offers.find(o => o.b === myApp);   // your app goes first when it has the bet
+  if (mine) offers = [mine, ...offers.filter(o => o !== mine)];
   const best = offers[0], diff = o => o.line != null && o.line !== best.line ? `${short(o.line)} at ` : "";
   return el("div", {class:"books"},
-    el("div", {class:"books-best"}, el("span", {class:"book-tag", text:"Best app"}),
+    el("div", {class:"books-best"}, el("span", {class:"book-tag", text: mine ? "Your app" : "Best app"}),
       el("strong", {text:`${bookName(best.b)} ${amer(best.price)}`}),
       el("small", {text:` ${textAt(best.line)}${best.p != null ? `, ${pct(best.p)} to hit there` : ""}`}),
       copyBtn(copyAt(best.line)), openBtn(best)),
@@ -534,7 +544,9 @@ function propBooks(c, sp){
   const books = booksLine(propOffers(sp, c), line => pickText({...c, line}, sp), line => `${c.name} ${pickText({...c, line}, sp)}`,
     line => `${c.side === "under" ? "U" : "O"} ${line}`);
   const pe = pickemLine(c, sp);
-  return books && pe ? el("div", {}, books, pe) : books || pe;
+  const out = books && pe ? el("div", {}, books, pe) : books || pe;
+  if (out && myApp && !appProp(sp, c)) out.prepend(el("small", {class:"books-rest", text:`Not posted on ${bookName(myApp)} in today's prices.`}));
+  return out;
 }
 // PrizePicks, Underdog and Pick6 lines for a pick, with the chance of the pick's side at each app's own line
 function pickemLine(c, sp){
@@ -545,11 +557,11 @@ function pickemLine(c, sp){
   }
   if (!rows.length) return null;
   const word = b => (DFS_WORDS[b] || ["Over","Under"])[c.side === "under" ? 1 : 0];
-  rows.sort((a, b) => (b[2] || 0) - (a[2] || 0));
+  rows.sort((a, b) => (b[0] === myApp) - (a[0] === myApp) || (b[2] || 0) - (a[2] || 0));
   const bet = r => pickText({...c, line: r[1]}, sp).replace(/^(Over|Under)/, word(r[0]));
   const top = rows[0], txt = r => `${bookName(r[0])} ${bet(r)}${r[2] != null ? ` (${pct(r[2])})` : ""}`;
   return el("div", {class:"books"},
-    el("div", {class:"books-best"}, el("span", {class:"book-tag", text:"Pick'em"}), el("strong", {text:txt(top)}),
+    el("div", {class:"books-best"}, el("span", {class:"book-tag", text: top[0] === myApp ? "Your app" : "Pick'em"}), el("strong", {text:txt(top)}),
       copyBtn(`${c.name} ${bet(top)}`)),
     rows.length > 1 ? el("small", {class:"books-rest", text:"Also: " + rows.slice(1).map(r => `${bookName(r[0])} ${r[1]}${r[2] != null ? ` (${pct(r[2])})` : ""}`).join(", ")}) : null);
 }
@@ -590,11 +602,98 @@ function parlayBooks(legs, sameGame){
 }
 const propLegs = (legs, sp) => legs.map(c => ({offers: propOffers(sp, c), text: line => `${c.name} ${pickText(line != null ? {...c, line} : c, sp)}`}));
 const gameLegs = (d, sp, legs) => legs.map(b => ({offers: gameOffers(d, sp, b), text: line => `${betText(d, line !== undefined ? {...b, line} : b)} (${matchup(d, b.g)})`}));
-// pick the apps you can use; the best app is chosen among these
-function appsPicker(redraw){
-  if (!odds || !odds.books || !Object.keys(odds.books).length) return null;
+/* ---------- Your app: build every parlay for the one app you bet on ---------- */
+// Sportsbooks have no public way to link an account, so "connecting" your app means telling the page which one you use
+// (or reading it off a slip you upload). After that, parlays use only the bets that app has posted, at its own lines and prices.
+const logit = p => Math.log(p / (1 - p)), unlogit = x => 1 / (1 + Math.exp(-x));
+const clampP = p => Math.min(0.99, Math.max(0.01, p));
+// the pick's chance at another line: the model's chance there (q, for the pick's side), moved by as much as the books moved the pick
+function atBookLine(c, q){
+  const m = c.mkt;
+  if (!m || m.pm == null || c.p == null) return q;
+  const pm = c.side === "under" ? 1 - m.pm : m.pm;
+  return unlogit(logit(clampP(q)) + logit(clampP(c.p)) - logit(clampP(pm)));
+}
+// a player prop pick -> {line, price, p, link} at your app (price null on pick'em apps), or null when it hasn't posted it.
+// p is the pick's chance at the app's own line: the model's chance there, moved by as much as the books moved the pick.
+function appProp(sp, c, app = myApp){
+  if (!app || !odds || !odds.props) return null;
+  const over = c.side !== "under", side = q => over ? q : 1 - q;
+  const r = (((odds.props[sp] || {})[oddsKey(c.name)] || {})[c.key] || []).find(x => x[0] === app);
+  if (!r){
+    const d = (c.dfs || []).find(x => x[0] === app);
+    return d && d[2] != null ? {b: app, line: d[1], price: null, p: d[2], link: null, pm: null} : null;
+  }
+  const price = over ? r[2] : r[3];
+  if (!DFS.has(app) && price == null) return null;
+  let p = r[1] === c.line ? c.p : null;
+  if (p == null && r[4] != null) p = atBookLine(c, side(r[4]));
+  if (p == null) return null;
+  const pe = (c.dfs || []).find(x => x[0] === app && x[1] === r[1]);
+  return {b: app, line: r[1], price: DFS.has(app) ? null : price, p: pe && pe[2] != null ? pe[2] : p, link: over ? r[5] : r[6], pm: r[4]};
+}
+// props at your app: the ones it posted move to its line (and still lean the pick's way), the rest stay at the model's line
+function appProps(sp, list){
+  if (!myApp || !odds) return list;
+  return list.map(c => { const o = appProp(sp, c); if (!o || o.p <= 0.5) return c;
+    // the model's chance at the app's line goes with it, so other apps' chances still line up
+    const mkt = c.mkt && o.line !== c.line ? (o.pm != null ? {...c.mkt, pm: o.pm} : null) : c.mkt;
+    return {...c, line: o.line, p: o.p, app: o, mkt};
+  });
+}
+// a college game bet at your app's line and price, or null
+function appGame(d, sp, b){
+  if (!myApp || DFS.has(myApp)) return null;
+  return gameOffers(d, sp, b).find(o => o.b === myApp && o.p != null) || null;
+}
+// bets your app has posted rank ahead of the rest when parlays are built
+const poss = n => /s$/i.test(n) ? n + "'" : n + "'s";
+const appFirst = c => c.p + (c.app ? 1 : 0);
+// what you'd type or paste into the app: pick'em apps say More/Less or Higher/Lower
+const appWords = (text, app = myApp) => DFS_WORDS[app] ? text.replace(/^(Over|Under)\b/, w => DFS_WORDS[app][w === "Over" ? 0 : 1]) : text;
+const notOnApp = c => myApp && odds && !c.app ? `, not on ${bookName(myApp)} today` : "";
+// a parlay at your app. legs: [{o, text}] where o is the leg's offer at the app (null if it hasn't posted it)
+function appParlay(legs, sameGame){
+  if (!myApp) return null;
+  const name = bookName(myApp), on = legs.filter(l => l.o), pe = DFS.has(myApp);
+  const copy = legs.map(l => appWords(l.text)).join("\n");
+  let head;
+  if (!odds) head = [el("strong", {text:name}), el("small", {text:" Today's app prices aren't loaded, so these legs are at the model's lines. Check each one in the app."})];
+  else if (on.length === legs.length){
+    const p = on.reduce((x, l) => x * l.o.p, 1);
+    if (pe) head = [el("strong", {text:`${name}: ${legs.length} picks`}),
+      el("small", {text:` all at ${poss(name)} lines. Fair payout ${(1 / p).toFixed(1)}x, so it's worth playing if ${name} pays more than that.`})];
+    else {
+      const dec = on.reduce((x, l) => x * decOdds(l.o.price), 1);
+      head = [el("strong", {text:`${name} ${decToAmer(dec)}`}),
+        el("small", {text:` all ${legs.length} legs at ${poss(name)} lines and prices${sameGame ? ", legs' prices multiplied (the app prices same-game parlays lower)" : ""}. ${p * dec >= 1 ? "Pays more than the model's fair odds." : `Pays less than the fair odds of ${toAmerican(p)}, as most parlays do after the app's cut.`}`})];
+    }
+  } else head = [el("strong", {text:name}),
+    el("small", {text:` has posted ${on.length} of ${legs.length} legs in today's prices. The others are at the model's line, so check that ${name} offers them (its line may differ).`})];
+  return el("div", {class:"books"},
+    el("div", {class:"books-best"}, el("span", {class:"book-tag", text:"Your app"}), ...head, copyBtn(copy, `Copy for ${name}`)),
+    legs.some(l => l.o && l.o.link) && on.length === 1 ? openBtn(on[0].o) : null);
+}
+const appPropLegs = (legs, sp) => legs.map(c => ({o: c.app || null, text: `${c.name} ${pickText(c, sp)}`}));
+const appGameLegs = (d, sp, legs) => legs.map(b => ({o: b.app || null, text: `${betText(d, b)} (${matchup(d, b.g)})`}));
+// pick your app (and, under it, the other apps you have for the price comparisons)
+function appsPicker(redraw, college = false){
+  const feed = odds && odds.books ? Object.keys(odds.books) : [];
+  const keys = [...APPS.map(a => a[0]), ...feed.filter(k => !APP_NAMES[k])];
+  const sel = el("select", {"aria-label":"Your betting app"},
+    el("option", {value:"", text:"Any app (best price)"}),
+    ...keys.map(k => el("option", {value:k, text: bookName(k) + (feed.length && !feed.includes(k) ? " (no prices today)" : ""), selected: k === myApp ? "" : false})));
+  sel.onchange = () => { setMyApp(sel.value); toast(sel.value ? `Parlays are now built for ${bookName(sel.value)}.` : "Parlays use the best price across apps."); redraw(); };
+  const note = !myApp ? "Pick the app you bet on and every parlay is built from the bets it has posted, at its lines and prices, ready to copy in. You can also upload a slip from it and the page will pick it up."
+    : college && DFS.has(myApp) ? `${bookName(myApp)} is a pick'em app with player props only, and college bets here are game lines only, so these picks use the books' lines.`
+    : !odds ? `Building for ${bookName(myApp)}. Today's app prices aren't loaded yet, so legs are at the model's lines.`
+    : `Building for ${bookName(myApp)}: legs it has posted come first, at its lines${DFS.has(myApp) ? " with its More/Less wording" : " and prices"}. Only a few games' props are priced each morning, so other legs are flagged.`;
+  const box = el("div", {class:"apps"},
+    el("label", {class:"field app-pick"}, el("span", {text:"Your app"}), sel),
+    el("p", {class:"sub", text:note}));
+  if (!odds || !feed.length) return box;
   const mine = myBooks(), all = Object.entries(odds.books).sort((a, b) => a[1].localeCompare(b[1]));
-  const box = el("details", {class:"apps"}, el("summary", {text:`Your apps: ${mine ? mine.map(bookName).join(", ") : "all"}`}));
+  const more = el("details", {}, el("summary", {text:`Other apps you have: ${mine ? mine.map(bookName).join(", ") : "all"}`}));
   const grid = el("div", {class:"apps-grid"});
   all.forEach(([k, name]) => {
     const cb = el("input", {type:"checkbox", checked: !mine || mine.includes(k) ? "" : false});
@@ -605,8 +704,9 @@ function appsPicker(redraw){
     };
     grid.append(el("label", {}, cb, el("span", {text:name})));
   });
-  box.append(el("p", {class:"sub", text:"Tick the sportsbook apps you have (or that are legal where you are). Each pick's best app is chosen from these."}), grid,
+  more.append(el("p", {class:"sub", text:"Tick the sportsbook apps you have (or that are legal where you are). Price comparisons under each pick use these."}), grid,
     el("p", {class:"why", text:`Prices from ${odds.source || "the books"}, updated ${TS.ago(odds.updated)}. Lines move during the day, so check the price in the app before you bet.`}));
+  box.append(more);
   return box;
 }
 
@@ -635,16 +735,17 @@ function legPicker(max, redraw){
 // Later parlays share no player with earlier ones. cands carry .p; gameOf and whoOf give a pick's game and person.
 // fits(c, legs), when given, lets a parlay with more legs than games fill up with the next likeliest picks from
 // games already in it (a different player each), as long as fits says the pick goes with the legs so far.
-function buildParlays(cands, k, n, gameOf, whoOf = () => null, fits = null){
+// score(c) orders the picks (their chance, unless your app's posted bets should go first)
+function buildParlays(cands, k, n, gameOf, whoOf = () => null, fits = null, score = c => c.p){
   const out = [], used = new Set();
   for (let i = 0; i < n; i++){
     const free = cands.filter(c => { const who = whoOf(c); return who == null || !used.has(who); });
     const byGame = new Map();
-    for (const c of free){ const g = gameOf(c), cur = byGame.get(g); if (!cur || c.p > cur.p) byGame.set(g, c); }
-    const legs = [...byGame.values()].sort((a, b) => b.p - a.p).slice(0, k);
+    for (const c of free){ const g = gameOf(c), cur = byGame.get(g); if (!cur || score(c) > score(cur)) byGame.set(g, c); }
+    const legs = [...byGame.values()].sort((a, b) => score(b) - score(a)).slice(0, k);
     if (legs.length < k && fits){
       const who = new Set(legs.map(whoOf).filter(w => w != null));
-      for (const c of [...free].sort((a, b) => b.p - a.p)){
+      for (const c of [...free].sort((a, b) => score(b) - score(a))){
         if (legs.length >= k) break;
         const w = whoOf(c);
         if (legs.includes(c) || (w != null && who.has(w)) || !fits(c, legs)) continue;
@@ -725,7 +826,7 @@ function bestPanel(b, sp){
   const picks = v ? v.picks.slice(0, 12) : b.picks, overs = v ? v.overs : (b.overs || []), nGames = v ? v.games : b.games;
   const isDef = !v || (chosen.length === def.length && chosen.every(d => def.includes(d)));
   const title = isDef && !/^\d{4}-/.test(b.slate || "") ? slateName(b) : !v ? slateName(b) : on.length > 3 ? `${on.length} days` : on.map(x => dayName(x.date)).join(" + ");
-  box.append(el("h2", {text:`Best bets: ${title}`}), dayPicker(sp, days, chosen, redraw, unit) || "", appsPicker(redraw) || "");
+  box.append(el("h2", {text:`Best bets: ${title}`}), dayPicker(sp, days, chosen, redraw, unit) || "", appsPicker(redraw));
   if (v && on.some(x => x.date !== days[0].date) && sp !== "nfl")
     box.append(el("p", {class:"sub", text:"Later days list only teams that don't play before then, since the model prices each team's next game. The rest show up once their earlier game is played."}));
   if (!picks.length){ box.append(el("p", {class:"empty", style:"margin:0", text: v ? "No picks for these days yet." : b.note || "No picks for this slate yet."})); return box; }
@@ -733,15 +834,16 @@ function bestPanel(b, sp){
   const fresh = sp === "ufc" ? "Rebuilt every morning with the latest results and the next card."
     : sp === "soc" || sp === "cri" ? "Rebuilt every morning with the latest results; players left out of their team's recent matches are skipped, since injury news and lineups aren't in the free data."
     : "Rebuilt every morning with the latest results and injury tags; injured players are left out.";
-  box.append(el("p", {class:"sub", text:`The trained model's most likely props across ${nGames} ${unit}${nGames === 1 ? "" : "s"}, each at the line nearest his average over ${basis}. ${odds && odds.props && odds.props[sp] ? "Where the apps have posted the prop, the best app shows under it (best payout for the model's chance at that app's own line), with every other app that lists him." : "Your book's line may differ, so tap a pick to check it at that line."} ${fresh}`}));
+  box.append(el("p", {class:"sub", text:`The trained model's most likely props across ${nGames} ${unit}${nGames === 1 ? "" : "s"}, each at the line nearest his average over ${basis}. ${odds && odds.props && odds.props[sp] && myApp ? `Where ${bookName(myApp)} has posted the prop, its line shows under it with the other apps that list him; the parlays use ${poss(bookName(myApp))} lines.` : odds && odds.props && odds.props[sp] ? "Where the apps have posted the prop, the best app shows under it (best payout for the model's chance at that app's own line), with every other app that lists him." : "Your book's line may differ, so tap a pick to check it at that line."} ${fresh}`}));
   const byId = new Map([...b.picks, ...(b.extra || [])].map(c => [c.pid + ":" + c.key, c]));
   // build the parlays here at the chosen size, from the chosen days' picks (or the older one-slate pool)
-  const pool = v ? v.picks : (b.pool || [...b.picks.map(c => c.pid + ":" + c.key), ...(b.extra || []).map(c => c.pid + ":" + c.key)]).map(k => byId.get(k)).filter(Boolean);
+  // with your app picked, its posted props move to its lines and go first
+  const pool = appProps(sp, v ? v.picks : (b.pool || [...b.picks.map(c => c.pid + ":" + c.key), ...(b.extra || []).map(c => c.pid + ":" + c.key)]).map(k => byId.get(k)).filter(Boolean));
   const gameOf = c => [c.team, c.opp].sort().join("-") + c.date;
   // one leg per game first; past the number of games, more players from the same games (never both fighters to win)
   const games = gamesIn(pool, gameOf), maxLegs = Math.min(MAX_LEGS, new Set(pool.map(c => c.pid)).size);
   const fits = (c, legs) => !(c.key === "win" && legs.some(l => l.key === "win" && gameOf(l) === gameOf(c)));
-  const parlays = buildParlays(pool, Math.min(parlayLegs, maxLegs), 3, gameOf, c => c.pid, fits);
+  const parlays = buildParlays(pool, Math.min(parlayLegs, maxLegs), 3, gameOf, c => c.pid, fits, appFirst);
   if (maxLegs >= 2 && parlays.length){
     const k = parlays[0].legs.length;
     box.append(el("div", {class:"bar-row pick-head"}, el("h3", {text:`${k}-leg parlays`}), legPicker(maxLegs, redraw)));
@@ -751,11 +853,11 @@ function bestPanel(b, sp){
     parlays.forEach((pl, i) => {
       const legs = pl.legs;
       const card = el("div", {class:`parlay ${tier(pl.p, legs.length)}`},
-        el("div", {class:"parlay-top"}, el("strong", {text: i === 0 ? "Best parlay" : `Parlay ${i + 1}`}), chancePill(pl.p, legs.length)),
+        el("div", {class:"parlay-top"}, el("strong", {text: myApp && odds && legs.every(c => c.app) ? (i === 0 ? `Best on ${bookName(myApp)}` : `On ${bookName(myApp)} ${i + 1}`) : i === 0 ? "Best parlay" : `Parlay ${i + 1}`}), chancePill(pl.p, legs.length)),
         el("ul", {}, ...legs.map(c => el("li", {},
           el("button", {class:"linkish", text:c.name, onclick: () => openPick(c)}),
-          el("span", {text:` ${pickText(c, sp)}`}), el("small", {text:` ${vsAt(c.home)} ${c.opp}, ${pct(c.p)}`})))),
-        parlayBooks(propLegs(legs, sp), false) || "",
+          el("span", {text:` ${appWords(pickText(c, sp))}`}), el("small", {text:` ${vsAt(c.home)} ${c.opp}, ${pct(c.p)}${notOnApp(c)}`})))),
+        (myApp ? appParlay(appPropLegs(legs, sp), false) : parlayBooks(propLegs(legs, sp), false)) || "",
         el("div", {class:"parlay-foot"}, el("small", {text:`Fair odds ${toAmerican(pl.p)}. ${sharesGame(legs, gameOf) ? `Some legs share a ${unit}, so they lean on each other a little.` : `One leg per ${unit}, so the legs don't lean on each other.`}`}),
           el("button", {class:"btn tiny", text:"Check in slip", onclick: () => checkParlay(legs, sp)})));
       grid.append(card);
@@ -953,14 +1055,15 @@ function renderGames(d, sp){
       + `The model rates every team from this season's scores, with last season's games carrying the early weeks, and adds a home-field edge of ${fmt1(M.hfa || 0)} points. `
       + `Where the book has posted a line, the chances start from that line and move ${Math.round((M.k || 0) * 100)}% of the way toward the model, because that's how much of the gap held up on last season's games.`
       + (bt.games ? ` Tested week by week on ${bt.season} (${bt.games.toLocaleString()} games), it picked the winner ${pct(bt.winner)} of the time${bt.ats ? ` and went ${pct(bt.ats.pct)} against the spread` : ""}${bt.ou ? ` and ${pct(bt.ou.pct)} on totals` : ""}.` : "")
-      + ` Beating -110 takes 52.4%, so treat spread and total picks as leans.`}), dayPicker(sp, days, chosen, () => renderGames(d, sp)) || "", appsPicker(() => renderGames(d, sp)) || "");
+      + ` Beating -110 takes 52.4%, so treat spread and total picks as leans.`}), dayPicker(sp, days, chosen, () => renderGames(d, sp)) || "", appsPicker(() => renderGames(d, sp), true));
   app.append(intro);
   if (!d.games.length){
     intro.append(el("p", {class:"empty", style:"margin:0", text:`No ${gameSportName(sp)} games in the next few days. Picks show up here once the schedule has games.`}));
     return;
   }
   if (gameView.open){ const g = d.games.find(x => x.id === gameView.open); if (g) app.append(gamePanel(d, sp, g)); }
-  const all = list.flatMap(g => gameBets(d, g));
+  // with your app picked, each bet it has posted moves to its line and price (and goes first in the parlay)
+  const all = list.flatMap(g => gameBets(d, g)).map(b => { const o = appGame(d, sp, b); return o ? {...b, line: o.line != null ? o.line : b.line, p: o.p, odds: o.price, book: true, app: o} : b; });
   const top = (pred, n) => all.filter(b => b.p > 0.5 && pred(b)).sort((a, b) => b.p - a.p).slice(0, n);   // the side the model favors
   const spreads = top(b => b.market === "spread" && b.book, 8), totals = top(b => b.market === "total" && b.book, 6);
   const mls = top(b => b.market === "ml", 8);
@@ -976,8 +1079,8 @@ function renderGames(d, sp){
   const games = gamesIn(legPool, b => b.g.id), slots = [...kinds.values()].reduce((n, x) => n + x.size, 0);
   const maxLegs = Math.min(Math.max(games, slots), MAX_LEGS), k = Math.min(parlayLegs, maxLegs);
   const pairs = (b, legs) => { const same = legs.filter(l => l.g.id === b.g.id); return same.length < 2 && same.every(l => (l.market === "total") !== (b.market === "total")); };
-  const byLine = k <= games ? buildParlays(lean, k, 1, b => b.g.id)[0] : null;
-  const top1 = byLine || (k <= games ? buildParlays(legPool, k, 1, b => b.g.id)[0] : buildParlays(good, k, 1, b => b.g.id, () => null, pairs)[0]);
+  const byLine = k <= games ? buildParlays(lean, k, 1, b => b.g.id, () => null, null, appFirst)[0] : null;
+  const top1 = byLine || (k <= games ? buildParlays(legPool, k, 1, b => b.g.id, () => null, null, appFirst)[0] : buildParlays(good, k, 1, b => b.g.id, () => null, pairs, appFirst)[0]);
   const legs = top1 ? top1.legs : [];
   const box = el("section", {class:"panel best"});
   if (legs.length >= 2){
@@ -988,8 +1091,8 @@ function renderGames(d, sp){
       el("div", {class:"parlays"}, el("div", {class:`parlay ${tier(p, k)}`},
       el("div", {class:"parlay-top"}, el("strong", {text:"Best parlay"}), chancePill(p, k)),
       el("ul", {}, ...legs.map(b => el("li", {}, el("button", {class:"linkish", text:betText(d, b), onclick: () => openGame(d, sp, b.g)}),
-        el("small", {text:` ${matchup(d, b.g)}, ${pct(b.p)}`})))),
-      parlayBooks(gameLegs(d, sp, legs), false) || "",
+        el("small", {text:` ${matchup(d, b.g)}, ${pct(b.p)}${myApp && !DFS.has(myApp) ? notOnApp(b) : ""}`})))),
+      (myApp && !DFS.has(myApp) ? appParlay(appGameLegs(d, sp, legs), false) : parlayBooks(gameLegs(d, sp, legs), false)) || "",
       el("div", {class:"parlay-foot"}, el("small", {text:`Fair odds ${toAmerican(p)}. ${sharesGame(legs, b => b.g.id) ? "Some games carry two legs." : "One leg per game."}`}),
         el("button", {class:"btn tiny", text:"Check in slip", onclick: () => addBets(d, sp, legs, true)})))));
   }
@@ -1835,6 +1938,8 @@ async function readSlipText(text){
   const r = SLIP.parse(text, idx, idx.opts);
   if (!r.legs.length){ slip.busy = ""; slip.msg = "Couldn't find any legs. Try pasting the text, or add legs below one at a time."; renderSlip(); return; }
   slip.legs.push(...r.legs);
+  // a slip from an app tells us which app you use: set it if you haven't picked one, else offer to switch
+  if (r.app){ slip.app = r.app; if (!myApp){ setMyApp(r.app); toast(`Read a ${bookName(r.app)} slip. Parlays are now built for ${bookName(r.app)}.`); render(); } }
   if (r.odds != null){ slip.odds = r.odds; slip.oddsFrom = r.oddsFrom; }
   if (r.stake != null){ slip.stake = r.stake; slip.bonus = r.bonus; }
   slip.busy = "Modeling each leg..."; renderSlip();
@@ -1965,9 +2070,17 @@ function renderSlip(){
   host.append(sum);
   // which app pays the most for these legs (player props the morning's odds cover; game legs aren't matched here)
   const propLegsIn = slip.legs.filter(l => !l.kind && !l.unsupported && l.key && l.line != null);
-  const slipBooks = propLegsIn.length === slip.legs.length ? parlayBooks(propLegsIn.map(l => ({offers: propOffers(l.sport, l),
+  const slipBooks = propLegsIn.length === slip.legs.length && myApp ? appParlay(propLegsIn.map(l => {
+      const o = appProp(l.sport, l);
+      return {o: o && o.line === l.line ? o : null, text: `${l.name} ${pickText(l, l.sport)}`};
+    }), sameGame)
+    : propLegsIn.length === slip.legs.length ? parlayBooks(propLegsIn.map(l => ({offers: propOffers(l.sport, l),
     text: line => `${l.name} ${pickText(line != null ? {...l, line} : l, l.sport)}`})), sameGame) : null;
   if (slipBooks) host.append(slipBooks);
+  if (slip.app && slip.app !== myApp)
+    host.append(el("div", {class:"books"}, el("div", {class:"books-best"},
+      el("small", {text:`This looks like a ${bookName(slip.app)} slip${myApp ? `, and your app is set to ${bookName(myApp)}` : ""}.`}),
+      el("button", {class:"btn tiny", text:`Build my parlays for ${bookName(slip.app)}`, onclick: () => { setMyApp(slip.app); toast(`Parlays are now built for ${bookName(slip.app)}.`); render(); renderSlip(); }}))));
   const notes = [];
   if (weakest && modeled.length > 1) notes.push(`Weakest leg: ${legText(weakest)} at ${pct(weakest.p)}.`);
   if (slip.odds != null && slip.oddsFrom === "legs") notes.push("Slip odds are the legs' odds multiplied. If your book shows different odds for the whole slip, type them in.");
@@ -1976,7 +2089,7 @@ function renderSlip(){
   notes.forEach(n => host.append(el("p", {class:"why", text:n})));
   host.append(el("div", {class:"actions", style:"justify-content:flex-start"},
     el("button", {class:"btn primary", text: slip.legs.length > 1 ? "Track this parlay" : "Track this bet", disabled: modeled.length ? false : "", onclick: trackSlip}),
-    el("button", {class:"btn", text:"Start over", onclick: () => { slip.legs = []; slip.odds = null; slip.stake = null; slip.bonus = false; slip.msg = ""; renderSlip(); }})));
+    el("button", {class:"btn", text:"Start over", onclick: () => { slip.legs = []; slip.odds = null; slip.stake = null; slip.bonus = false; slip.msg = ""; slip.app = null; renderSlip(); }})));
 }
 function teamLegRow(leg, rm){
   const redo = async () => { await modelLeg(leg); renderSlip(); };

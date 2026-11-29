@@ -682,9 +682,23 @@ SF|Dons|San Francisco|`;
     if (pay){ stake = pay.stake; bonus = pay.bonus; if (odds == null && pay.odds != null){ odds = pay.odds; oddsFrom = "payout"; } }
     if (odds == null && legDec){ odds = fromDec(legDec); oddsFrom = "legs"; }
     if (odds == null && legs.length === 1 && legs[0].odds != null){ odds = legs[0].odds; oddsFrom = "legs"; }
-    return {legs, odds, stake, bonus, oddsFrom};
+    return {legs, odds, stake, bonus, oddsFrom, app: detectApp(text)};
   }
 
-  return {parse, buildIndex, findLine, findMarket, findTeams, setTeams, norm, MARKETS, TEAMS};
+  // which app the slip came from, by the app's name or wording on it (The Odds API's book keys), or null.
+  // Pick6 comes before DraftKings since its slips say both; Underdog needs more than the word, which is also a betting term.
+  const APP_SIGNS = [
+    ["pick6", /\bpick ?6\b|\bpick six\b/i], ["prizepicks", /prize ?picks|\bpower play\b|\bflex play\b/i],
+    ["underdog", /underdog (fantasy|sports|pick'?em)|\bunderdog\b[\s\S]*\b(higher|lower)\b|\b(higher|lower)\b[\s\S]*\bunderdog\b/i],
+    ["fanduel", /fan ?duel/i], ["draftkings", /draft ?kings/i], ["betmgm", /bet ?mgm/i], ["williamhill_us", /caesars(?! superdome)/i],
+    ["espnbet", /espn ?bet/i], ["fanatics", /fanatics/i], ["betrivers", /bet ?rivers/i], ["hardrockbet", /hard ?rock ?bet/i],
+    ["bovada", /bovada/i], ["betonlineag", /betonline/i], ["fliff", /\bfliff\b/i]];
+  function detectApp(text){
+    const t = String(text || "");
+    const hit = APP_SIGNS.find(([, re]) => re.test(t));
+    return hit ? hit[0] : null;
+  }
+
+  return {parse, detectApp, buildIndex, findLine, findMarket, findTeams, setTeams, norm, MARKETS, TEAMS};
 })();
 if (typeof module !== "undefined") module.exports = SLIP;
