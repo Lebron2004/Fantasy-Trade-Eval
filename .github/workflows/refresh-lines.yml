@@ -1,0 +1,82 @@
+name: Refresh betting lines
+
+# Props get posted, moved and pulled all day (a player ruled out, a line moved), so every two hours from morning to
+# late night (US Eastern) this re-reads the free betting lines and re-picks the best bets at them, without the
+# hour-long rebuild and retrain the morning run does. It uses no Odds API credits.
+on:
+  schedule:
+    - cron: "30 13-23/2 * * *"
+    - cron: "30 1,3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: update-and-deploy
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.props.outputs.cache-matched-key != '' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # the props files the latest run built (morning run or an earlier refresh)
+      - id: props
+        uses: actions/cache/restore@v4
+        with:
+          path: site/data/props
+          key: site-props-none
+          restore-keys: site-props-
+
+      - name: Re-read the betting lines
+        if: steps.props.outputs.cache-matched-key != ''
+        run: python scripts/update_pickem_lines.py
+
+      - name: Re-pick the best bets at the new lines
+        if: steps.props.outputs.cache-matched-key != ''
+        run: python scripts/best_bets.py
+
+      - name: Keep these props for the next refresh
+        if: steps.props.outputs.cache-matched-key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: site/data/props
+          key: site-props-${{ github.run_id }}
+
+      - if: steps.props.outputs.cache-matched-key != ''
+        uses: actions/configure-pages@v5
+
+      - if: steps.props.outputs.cache-matched-key != ''
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: refresh
+    if: needs.refresh.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url || steps.deploy_retry.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
+        continue-on-error: true
+
+      - name: Wait before retrying the deploy
+        if: steps.deploy.outcome == 'failure'
+        run: sleep 60
+
+      - id: deploy_retry
+        if: steps.deploy.outcome == 'failure'
+        uses: actions/deploy-pages@v4

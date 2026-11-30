@@ -261,6 +261,8 @@ def build_sport(sport):
                 continue          # the apps posted this game's props and this one isn't among them
             mk = market_line(rows) if rows else None
             pm = model_over(doc, sport, key, mk["line"]) if mk else None
+            if rows and pm is None:
+                continue          # posted at a line the model can't price: never pick it at a made-up line instead
             if pm is None:
                 mk = None
                 line, p_over = book_line(entry, vals)
