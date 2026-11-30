@@ -171,12 +171,12 @@ def espn(sport, found, report):
     names, rosters, n, unmapped, sample = {}, set(), 0, {}, None
     providers_seen = {}
     for eid, cid, teams in events[:16]:
-        base = f"{CORE}{ESPN_LEAGUE[sport]}/events/{eid}/competitions/{cid}/odds"
+        base = f"{CORE}{ESPN_LEAGUE[sport].replace('/', '/leagues/')}/events/{eid}/competitions/{cid}/odds"
         try:
             provs = get(base + "?lang=en&region=us&limit=50").get("items", [])
         except Exception as e:
             provs = []
-            if CHECK and not providers_seen:
+            if CHECK and eid == events[0][0]:
                 print(f"  espn {sport}: odds list for {eid} failed ({str(e)[:80]})")
         if CHECK and eid == events[0][0]:
             print(f"  espn {sport}: odds list for {eid}: {json.dumps(provs)[:600]}")
