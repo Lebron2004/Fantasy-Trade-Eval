@@ -888,6 +888,7 @@ function goalPanel(opts, redraw){
 const offeredAnywhere = (sp, c) => !!(c.ok || c.mkt || (c.dfs && c.dfs.length) || propOffers(sp, c).length || c.app);
 const placeable = (sp, c) => myApp ? !!c.app : offeredAnywhere(sp, c);
 let onlyPlaceable = store.get("tradescale:only-placeable") !== false;
+const LINE_SPORTS = new Set(["nfl", "nba", "nhl", "mlb"]);
 // a game that has already started can't be bet before kickoff: hide its picks. Times are Eastern unless they carry a zone.
 function startTime(c){
   const t = c.time;
@@ -967,28 +968,33 @@ function bestPanel(b, sp){
   const all0 = fresh0(v ? v.picks : b.picks);
   const canCheck = !!(odds && odds.props && odds.props[sp]) || all0.some(c => c.ok || c.mkt || (c.dfs || []).length);
   const nPlace = all0.filter(c => placeable(sp, c)).length;
-  const filterOn = onlyPlaceable && canCheck && nPlace > 0;
+  // pro leagues have free line feeds (re-read every two hours), so there a pick nobody has posted is never shown
+  // unless you ask; elsewhere the filter only applies once some app's lines are in
+  const strict = LINE_SPORTS.has(sp);
+  const filterOn = onlyPlaceable && (strict || (canCheck && nPlace > 0));
   const keep = list => filterOn ? list.filter(c => placeable(sp, c)) : list;
   const picks = keep(all0).slice(0, 12), overs = keep(fresh0(v ? v.overs : (b.overs || []))), nGames = v ? v.games : b.games;
   const isDef = !v || (chosen.length === def.length && chosen.every(d => def.includes(d)));
   const title = isDef && !/^\d{4}-/.test(b.slate || "") ? slateName(b) : !v ? slateName(b) : on.length > 3 ? `${on.length} days` : on.map(x => dayName(x.date)).join(" + ");
   box.append(el("h2", {text:`Best bets: ${title}`}), dayPicker(sp, days, chosen, redraw, unit) || "", appsPicker(redraw));
-  if (canCheck){
+  if (canCheck || strict){
     const where = myApp ? bookName(myApp) : "an app";
     const cb = el("input", {type:"checkbox", checked: onlyPlaceable ? "" : false});
     cb.onchange = () => { onlyPlaceable = cb.checked; store.set("tradescale:only-placeable", onlyPlaceable); redraw(); };
     const hidden = all0.length - nPlace;
     box.append(el("label", {class:"check-row"}, cb, el("span", {text:` Only bets I can place on ${where}`}),
-      el("small", {text: !onlyPlaceable ? ` (off: showing every pick, ${hidden} not posted)` : nPlace === 0 ? ` (none of these picks is posted on ${where} yet, so all are shown)`
+      el("small", {text: !onlyPlaceable ? ` (off: showing every pick, ${hidden} not posted)` : nPlace === 0 && !strict ? ` (none of these picks is posted on ${where} yet, so all are shown)`
+        : nPlace === 0 ? (canCheck ? ` (none of these picks is posted on ${where} yet; lines usually go up on game day and are re-checked every two hours)` : " (the apps' lines couldn't be read yet; they're re-checked every two hours)")
         : hidden ? ` (${hidden} pick${hidden === 1 ? "" : "s"} not posted ${myApp ? "there" : "anywhere"} today hidden)` : ""})));
   } else box.append(el("p", {class:"sub", text:"Today's app lines aren't in yet, so these picks can't be checked against what the apps offer. Check each one in your app."}));
   if (v && on.some(x => x.date !== days[0].date) && sp !== "nfl")
     box.append(el("p", {class:"sub", text:"Later days list only teams that don't play before then, since the model prices each team's next game. The rest show up once their earlier game is played."}));
+  if (!picks.length && filterOn && all0.length){ box.append(el("p", {class:"empty", style:"margin:0", text:"No pick here is posted on an app yet, so none is recommended. Untick the box above to see the model's picks anyway."})); return box; }
   if (!picks.length){ box.append(el("p", {class:"empty", style:"margin:0", text: v ? "No picks for these days yet." : b.note || "No picks for this slate yet."})); return box; }
   const basis = sp === "ufc" ? "his last 10 fights" : "his last 10 games";
   const fresh = sp === "ufc" ? "Rebuilt every morning with the latest results and the next card."
     : sp === "soc" || sp === "cri" ? "Rebuilt every morning with the latest results; players left out of their team's recent matches are skipped, since injury news and lineups aren't in the free data."
-    : "Rebuilt every morning with the latest results and injury tags; injured players are left out.";
+    : "Rebuilt every morning with the latest results and injury tags (injured players are left out); the apps' lines are re-read every two hours, so a prop that's pulled drops off.";
   box.append(el("p", {class:"sub", text:`The trained model's most likely props across ${nGames} ${unit}${nGames === 1 ? "" : "s"}, each at the line nearest his average over ${basis}. ${odds && odds.props && odds.props[sp] && myApp ? `Where ${bookName(myApp)} has posted the prop, its line shows under it with the other apps that list him; the parlays use ${poss(bookName(myApp))} lines.` : odds && odds.props && odds.props[sp] ? "Where the apps have posted the prop, the best app shows under it (best payout for the model's chance at that app's own line), with every other app that lists him." : "Your book's line may differ, so tap a pick to check it at that line."} ${fresh}`}));
   const byId = new Map([...b.picks, ...(b.extra || [])].map(c => [c.pid + ":" + c.key, c]));
   // build the parlays here at the chosen size, from the chosen days' picks (or the older one-slate pool)
