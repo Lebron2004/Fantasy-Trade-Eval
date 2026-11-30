@@ -127,6 +127,120 @@ def load():
     return seasons, stats, games, pbp, players, cov_seasons
 
 
+# ---------------------------------------------------------------- weather (Open-Meteo, free, no key)
+# Outdoor and retractable-roof stadiums by nflverse stadium_id: (lat, lon). Domes need no weather.
+STADIUMS = {
+    "KAN00": (39.049, -94.484), "BUF00": (42.774, -78.787), "CHI98": (41.862, -87.617), "CIN00": (39.095, -84.516),
+    "MIA00": (25.958, -80.239), "NYC01": (40.814, -74.074), "SEA00": (47.595, -122.332), "CLE00": (41.506, -81.700),
+    "TAM00": (27.976, -82.503), "SFO01": (37.403, -121.970), "BAL00": (39.278, -76.623), "CAR00": (35.226, -80.853),
+    "GNB00": (44.501, -88.062), "JAX00": (30.324, -81.637), "BOS00": (42.091, -71.264), "NAS00": (36.166, -86.771),
+    "WAS00": (38.908, -76.864), "DEN00": (39.744, -105.020), "PHI00": (39.901, -75.168), "PIT00": (40.447, -80.016),
+    "PHO00": (33.528, -112.263), "HOU00": (29.685, -95.411), "DAL00": (32.748, -97.093), "IND00": (39.760, -86.164),
+    "ATL97": (33.755, -84.401), "LON00": (51.556, -0.280), "LON02": (51.604, -0.066), "GER00": (48.219, 11.625),
+    "SAO00": (-23.545, -46.474), "RIO00": (-22.912, -43.230), "MEX00": (19.303, -99.150), "MAD00": (40.453, -3.688),
+    "PAR00": (48.924, 2.360), "MEL00": (-37.820, 144.983),
+}
+WX_DIR = os.path.join(ROOT, ".cache", "weather")
+WX_VARS = "temperature_2m,wind_speed_10m,precipitation,snowfall"
+WX = {}            # stadium_id -> {"YYYY-MM-DDTHH:00" (Eastern): [temp F, wind mph, rain mm, snow cm]}
+
+
+def _wx_get(url):
+    return json.loads(fetch(url, tries=2))
+
+
+def _wx_store(sid, data):
+    h = (data or {}).get("hourly") or {}
+    rows = WX.setdefault(sid, {})
+    for i, t in enumerate(h.get("time") or []):
+        vals = [(h.get(k) or [None] * (i + 1))[i] for k in WX_VARS.split(",")]
+        if vals[0] is not None:
+            rows[t] = vals
+
+
+def load_weather(games):
+    """Hourly game-day weather at every outdoor stadium: past games from Open-Meteo's archive (kept in the workflow
+    cache, so each day is fetched once) and the next two weeks from its forecast. Best effort: on any failure the
+    model simply goes without the missing weather."""
+    os.makedirs(WX_DIR, exist_ok=True)
+    common = f"hourly={WX_VARS}&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=America%2FNew_York"
+    g = games[games["stadium_id"].isin(list(STADIUMS)) & (games["roof"].astype(str) != "dome")].copy()
+    g["day"] = pd.to_datetime(g["gameday"]).dt.date
+    soon = TODAY.toordinal() + 14
+    fails = 0
+    for sid, sub in g.groupby("stadium_id"):
+        path = os.path.join(WX_DIR, f"{sid}.json")
+        try:
+            WX[sid] = json.load(open(path, encoding="utf-8"))
+        except Exception:
+            WX[sid] = {}
+        lat, lon = STADIUMS[sid]
+        have = {k[:10] for k in WX[sid]}
+        old = sorted(d for d in sub["day"] if d.toordinal() <= TODAY.toordinal() - 6 and d.isoformat() not in have)
+        try:
+            if old and fails < 3:
+                _wx_store(sid, _wx_get(f"https://archive-api.open-meteo.com/v1/archive?latitude={lat}&longitude={lon}"
+                                       f"&start_date={old[0]}&end_date={old[-1]}&{common}"))
+            if any(TODAY.toordinal() - 6 < d.toordinal() <= soon for d in sub["day"]) and fails < 3:
+                _wx_store(sid, _wx_get(f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+                                       f"&past_days=7&forecast_days=16&{common}"))
+        except Exception as e:
+            fails += 1
+            print(f"  weather {sid}: skipped ({str(e)[:80]})", file=sys.stderr)
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(WX[sid], f, separators=(",", ":"))
+        except Exception:
+            pass
+    print(f"weather: {sum(len(v) for v in WX.values())} stadium-hours at {len(WX)} stadiums")
+
+
+def weather_at(g, roof):
+    """Weather over the three hours from kickoff: mean temperature and wind, total rain and snow. None in a dome."""
+    if roof == "dome" or g.stadium_id not in WX or pd.isna(g.gameday):
+        return None
+    try:
+        hh = int(str(g.gametime).split(":")[0]) if pd.notna(g.gametime) else 13
+    except ValueError:
+        hh = 13
+    rows = [WX[g.stadium_id].get(f"{g.gameday}T{h:02d}:00") for h in range(hh, min(hh + 3, 24))]
+    rows = [r for r in rows if r]
+    if not rows:
+        return None
+    col = lambda i: [r[i] for r in rows if r[i] is not None]
+    t, w, p, s = col(0), col(1), col(2), col(3)
+    return {"tp": int(round(sum(t) / len(t))) if t else None, "wd": int(round(sum(w) / len(w))) if w else None,
+            "pr": round(sum(p), 1) if p else None, "sn": round(sum(s), 1) if s else None}
+
+
+def rest_days(v):
+    return None if v is None or (isinstance(v, float) and math.isnan(v)) else int(min(v, 21))
+
+
+def qb_id(v):
+    return v if isinstance(v, str) and v else None
+
+
+# ---------------------------------------------------------------- injuries (today's player file from update_players.py)
+OUT_TAGS = {"Out", "IR", "PUP", "Sus", "Doubtful", "NFI", "COV"}
+
+
+def injured_names():
+    """Normalized "name|team" of every player ruled out, doubtful or on IR today, from site/data/nfl.json."""
+    try:
+        rows = json.load(open(os.path.join(ROOT, "site", "data", "nfl.json"), encoding="utf-8"))["players"]
+    except Exception:
+        return set()
+    fix = {"LAR": "LA", "JAC": "JAX", "WSH": "WAS"}
+    return {nkey(r[1]) + "|" + fix.get(r[2], r[2]) for r in rows if len(r) > 6 and r[6] in OUT_TAGS}
+
+
+def nkey(s):
+    import unicodedata
+    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower()
+    return " ".join(w for w in "".join(ch if ch.isalnum() else " " for ch in s).split() if w not in ("jr", "sr", "ii", "iii", "iv", "v"))
+
+
 # ---------------------------------------------------------------- game context
 def game_context(games):
     """(season, week, team) -> context from that team's point of view."""
@@ -142,7 +256,16 @@ def game_context(games):
                 "ts": None if pd.isna(ts) else int(ts), "os": None if pd.isna(os_) else int(os_),
                 "r": roof, "tp": None if pd.isna(g.temp) else int(g.temp), "wd": None if pd.isna(g.wind) else int(g.wind),
                 "dv": int(g.div_game) if pd.notna(g.div_game) else 0, "post": int(g.game_type != "REG"),
+                "rs": rest_days(g.home_rest if home else g.away_rest), "ors": rest_days(g.away_rest if home else g.home_rest),
+                "qb": qb_id(g.home_qb_id if home else g.away_qb_id), "oqb": qb_id(g.away_qb_id if home else g.home_qb_id),
             }
+            w = weather_at(g, roof)     # fills temperature and wind where the schedule has none, adds rain and snow
+            if w:
+                row = ctx[(int(g.season), int(g.week), team)]
+                for k in ("tp", "wd"):
+                    if row.get(k) is None and w.get(k) is not None:
+                        row[k] = w[k]
+                row.update({"pr": w.get("pr"), "sn": w.get("sn")})
     return ctx
 
 
@@ -157,11 +280,17 @@ def next_games(games):
                 continue
             sp = g.spread_line if home else (-g.spread_line if pd.notna(g.spread_line) else np.nan)
             implied = (g.total_line + sp) / 2 if pd.notna(g.total_line) and pd.notna(sp) else np.nan
+            roof = "dome" if str(g.roof) in ("dome", "closed") else "outdoors"
             out[team] = {"opp": opp, "home": home, "week": int(g.week), "date": str(g.gameday),
                          "time": None if pd.isna(g.gametime) else str(g.gametime),
                          "sp": r1(sp), "t": r1(g.total_line), "imp": r1(implied),
-                         "roof": "dome" if str(g.roof) in ("dome", "closed") else "outdoors",
-                         "div": int(g.div_game) if pd.notna(g.div_game) else 0}
+                         "roof": roof,
+                         "div": int(g.div_game) if pd.notna(g.div_game) else 0,
+                         "rest": rest_days(g.home_rest if home else g.away_rest), "orest": rest_days(g.away_rest if home else g.home_rest),
+                         "qb": qb_id(g.home_qb_id if home else g.away_qb_id), "oqb": qb_id(g.away_qb_id if home else g.home_qb_id)}
+            w = weather_at(g, roof)
+            if w:      # the forecast for kickoff (outdoors only)
+                out[team].update({k: v for k, v in w.items() if v is not None})
     lines = games[games["season"].isin([SEASON - 1, SEASON]) & games["total_line"].notna()]
     avg_team_total = float(lines["total_line"].mean() / 2) if len(lines) else 22.5
     return out, avg_team_total
@@ -305,11 +434,39 @@ def split_block(plays, rates, k):
 # ---------------------------------------------------------------- main build
 def build():
     seasons, stats, games, pbp, players, cov_seasons = load()
+    try:
+        load_weather(games[games["season"] >= seasons[0]])
+    except Exception as e:
+        print(f"  weather skipped: {str(e)[:120]}", file=sys.stderr)
     ctx = game_context(games)
     nxt, avg_team_total = next_games(games)
+    hurt = injured_names()
+    names = dict(zip(players["gsis_id"], players["display_name"]))
+    # the starting QB for each team's next game: the one on the schedule, unless he's ruled out today; then
+    # whoever has thrown the most for that team lately and isn't hurt
+    qbs = stats[(stats["position"] == "QB") & (stats["season"] == stats["season"].max())]
+    for team, ng in nxt.items():
+        cur = ng.get("qb")
+        if cur and nkey(names.get(cur, "")) + "|" + team not in hurt:
+            continue
+        mine = qbs[qbs["team"] == team]
+        recent = mine[mine["week"] >= mine["week"].max() - 2] if len(mine) else mine
+        ranked = recent.groupby("player_id")["attempts"].sum().sort_values(ascending=False)
+        pick = next((q for q in ranked.index if nkey(names.get(q, "")) + "|" + team not in hurt and q != cur), None)
+        if pick:
+            ng["qb_was"], ng["qb"] = cur, pick
+    for team, ng in nxt.items():      # the other side's QB, after the fixes
+        o = nxt.get(ng["opp"])
+        if o and o.get("opp") == team:
+            ng["oqb"] = o.get("qb")
+    for ng in nxt.values():
+        if ng.get("qb"):
+            ng["qbn"] = names.get(ng["qb"])
     defense, rank_by_season = defense_profiles(stats, pbp, seasons, cov_seasons)
     defense["avg_team_total"] = round(avg_team_total, 2)
 
+    pl_all = players[players["latest_team"].notna() & players["position"].replace({"FB": "RB"}).isin(POS)].copy()
+    pl_all["position"] = pl_all["position"].replace({"FB": "RB"})
     pl = players[players["status"].eq("ACT") & players["latest_team"].notna()].copy()
     pl["position"] = pl["position"].replace({"FB": "RB"})
     pl = pl[pl["position"].isin(POS)]
@@ -325,6 +482,17 @@ def build():
         team_seasons.setdefault(pid_, set()).add((int(s), t))
     usage = (stats[stats["season"] >= SEASON - 1].assign(u=lambda x: x["targets"] + x["carries"] + 0.5 * x["attempts"])
              .groupby(["player_id", "team"])["u"].sum())
+    # each player's usage per game over his last 8 games before a given week (for teammates who sit out)
+    ug = stats.assign(u=lambda x: x["targets"] + x["carries"] + 0.5 * x["attempts"], k=lambda x: x["season"] * 100 + x["week"])
+    use_hist = {pid_: (g_["k"].to_numpy(), g_["u"].to_numpy(float)) for pid_, g_ in ug.sort_values("k").groupby("player_id")}
+
+    def mate_use(mid, s_, w_):
+        h = use_hist.get(mid)
+        if h is None:
+            return 0.0
+        j = int(np.searchsorted(h[0], s_ * 100 + w_))
+        last = h[1][max(0, j - 8):j]
+        return float(last.mean()) if len(last) else 0.0
 
     global DROPBACKS
     DROPBACKS = pbp[pbp["qb_dropback"] == 1].copy()
@@ -343,7 +511,8 @@ def build():
         ps = ps.sort_values(["season", "week"])
 
         # teammates: most-used current teammates at skill spots
-        mates_df = pl[(pl["latest_team"] == team) & (pl["gsis_id"] != pid)]
+        # (any status, so a starter on IR still counts: his missing targets and carries go to someone)
+        mates_df = pl_all[(pl_all["latest_team"] == team) & (pl_all["gsis_id"] != pid)]
         mates = sorted(mates_df.itertuples(index=False), key=lambda m: -usage.get((m.gsis_id, team), 0))
         mates = [m for m in mates if usage.get((m.gsis_id, team), 0) > 0][:6]
 
@@ -362,13 +531,27 @@ def build():
                     if m.gsis_id in present.get((s, w, t), set()):
                         mp |= 1 << i
             row["mp"], row["me"] = mp, me
+            # usage missing from this game: targets + carries (+ half of dropbacks) per game of the teammates who sat
+            vo = vp = 0.0
+            for i, m in enumerate(mates):
+                if me >> i & 1 and not mp >> i & 1:
+                    u = mate_use(m.gsis_id, s, w)
+                    vo += u
+                    vp += u if m.position == pos else 0
+            if vo:
+                row["vo"], row["vp"] = round(vo, 1), round(vp, 1)
             log.append(row)
 
         cur = ps[ps["season"] == SEASON]
         recent = cur if len(cur) else ps[ps["season"] == SEASON - 1]
         ppg = float(recent["fantasy_points_ppr"].mean()) if len(recent) else 0.0
-        doc = {"id": pid, "name": p.display_name, "team": team, "pos": pos, "headshot": p.headshot if isinstance(p.headshot, str) else None,
-               "log": log, "mates": [{"id": m.gsis_id, "name": m.display_name, "pos": m.position} for m in mates],
+        out_now = [m for m in mates if nkey(m.display_name) + "|" + team in hurt]
+        nxt_out = {"vo": round(sum(mate_use(m.gsis_id, SEASON, 99) for m in out_now), 1),
+                   "vp": round(sum(mate_use(m.gsis_id, SEASON, 99) for m in out_now if m.position == pos), 1),
+                   "who": [m.display_name for m in out_now]} if out_now else None
+        doc = {"id": pid, "name": p.display_name, "team": team, "pos": pos, "out": nxt_out, "headshot": p.headshot if isinstance(p.headshot, str) else None,
+               "log": log, "mates": [{"id": m.gsis_id, "name": m.display_name, "pos": m.position,
+                                       **({"out": 1} if nkey(m.display_name) + "|" + team in hurt else {})} for m in mates],
                "scheme": scheme_splits(pid, pos, ps, pbp, cov_seasons)}
         with open(os.path.join(tmp_dir, f"{pid}.json"), "w", encoding="utf-8") as f:
             json.dump(doc, f, ensure_ascii=False, separators=(",", ":"))

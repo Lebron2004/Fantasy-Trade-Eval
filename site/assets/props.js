@@ -758,6 +758,145 @@ function buildParlays(cands, k, n, gameOf, whoOf = () => null, fits = null, scor
   }
   return out;
 }
+/* ---------- Bet to a goal: how much you put in, how much you want back ---------- */
+// You type your bet and the payout you want; the page finds the legs most likely to hit together whose prices
+// multiply to at least that payout. Real prices come from your app (or the best app) where it has posted the bet.
+let goal = (() => { const g = store.get("tradescale:goal") || {}; return {stake: +g.stake > 0 ? +g.stake : 10, back: +g.back > 0 ? +g.back : 100}; })();
+const saveGoal = () => store.set("tradescale:goal", goal);
+// pick'em apps pay a fixed multiple by how many picks (all must hit): the usual Power Play table. Apps and states vary.
+const PICKEM_PAY = {2: 3, 3: 6, 4: 10, 5: 20, 6: 37.5};
+const EST_PRICE = -115;   // a prop no app has priced today: about what books charge at a main line
+// the likeliest set of items whose decimal prices multiply to at least target, at most one per group and maxLegs in all.
+// items: [{p, dec}]. A knapsack over log-prices (in hundredths, rounded down so the real payout never falls short).
+function goalParlay(items, target, groupOf, maxLegs = MAX_LEGS){
+  const U = Math.max(1, Math.ceil(Math.log(target) * 100)), W = U + 1, L = maxLegs, NEG = -Infinity;
+  const byGroup = new Map();
+  items.forEach(it => { if (!(it.dec > 1 && it.p > 0)) return; const g = groupOf(it); if (!byGroup.has(g)) byGroup.set(g, []); byGroup.get(g).push(it); });
+  const groups = [...byGroup.values()];
+  let dp = new Float64Array((L + 1) * W).fill(NEG); dp[0] = 0;
+  const pick = [], prev = [];
+  for (const grp of groups){
+    const nd = dp.slice(), ch = new Int16Array((L + 1) * W), pv = new Int16Array((L + 1) * W);
+    grp.forEach((it, j) => {
+      const w = Math.floor(Math.log(it.dec) * 100), lp = Math.log(it.p);
+      if (w <= 0) return;
+      for (let l = 0; l < L; l++) for (let v = 0; v < W; v++){
+        const cur = dp[l * W + v]; if (cur === NEG) continue;
+        const k = (l + 1) * W + Math.min(U, v + w);
+        if (cur + lp > nd[k]){ nd[k] = cur + lp; ch[k] = j + 1; pv[k] = v; }
+      }
+    });
+    pick.push(ch); prev.push(pv); dp = nd;
+  }
+  let bl = -1, best = NEG;
+  for (let l = 1; l <= L; l++) if (dp[l * W + U] > best + 1e-12){ best = dp[l * W + U]; bl = l; }
+  if (bl < 0) return null;
+  const legs = [];
+  for (let gi = groups.length - 1, l = bl, v = U; gi >= 0 && l > 0; gi--){
+    const k = l * W + v, j = pick[gi][k];
+    if (j){ legs.push(groups[gi][j - 1]); v = prev[gi][k]; l--; }
+  }
+  legs.reverse();
+  return {legs, p: legs.reduce((x, it) => x * it.p, 1), dec: legs.reduce((x, it) => x * it.dec, 1)};
+}
+// the most the items can pay with one per group (their best prices, best groups first)
+function goalMax(items, groupOf, maxLegs = MAX_LEGS){
+  const top = new Map();
+  items.forEach(it => { const g = groupOf(it), cur = top.get(g); if (!cur || it.dec > cur.dec) top.set(g, it); });
+  return [...top.values()].sort((a, b) => b.dec - a.dec).slice(0, maxLegs).reduce((x, it) => x * it.dec, 1);
+}
+// a player prop at your app (or the best app): {c, p, dec, line, src: "app" | "book" | "est", b}
+function propPriced(sp, c){
+  if (myApp && DFS.has(myApp)) return c.app ? {c, p: c.app.p, dec: 2, line: c.app.line, src: "app", b: myApp} : null;
+  if (myApp && c.app && c.app.price != null) return {c, p: c.app.p, dec: decOdds(c.app.price), line: c.app.line, src: "app", b: myApp};
+  const offers = propOffers(sp, c).filter(o => o.p != null);
+  const o = myApp ? offers.find(x => x.b === myApp) : offers[0];
+  if (o) return {c, p: o.p, dec: decOdds(o.price), line: o.line, src: o.b === myApp ? "app" : "book", b: o.b};
+  if (myApp && odds && c.ok) return null;     // posted elsewhere, but not on your app
+  const pk = c.mkt && c.mkt.pk != null ? (c.side === "under" ? 1 - c.mkt.pk : c.mkt.pk) : null;
+  return {c, p: c.p, dec: pk != null ? Math.max(1.05, 1 / (pk * 1.045)) : decOdds(EST_PRICE), line: c.line, src: "est"};
+}
+// a college game bet at your app (or the best app)
+function gamePriced(d, sp, b){
+  const offers = gameOffers(d, sp, b).filter(o => o.p != null && o.price != null);
+  const o = myApp && !DFS.has(myApp) ? offers.find(x => x.b === myApp) : offers[0];
+  if (o) return {c: b, p: o.p, dec: decOdds(o.price), line: o.line, src: o.b === myApp ? "app" : "book", b: o.b};
+  if (b.market === "ml" && b.odds != null) return {c: b, p: b.p, dec: decOdds(b.odds), line: null, src: "book"};
+  return {c: b, p: b.p, dec: decOdds(-110), line: b.line, src: "est"};
+}
+const money0 = v => "$" + (v >= 1000 ? Math.round(v).toLocaleString() : (Math.round(v * 100) / 100).toFixed(v >= 100 || Number.isInteger(v) ? 0 : 2));
+// opts: {items: [{c, p, dec, line, src}], groupOf(it), looseGroup(it) (when one leg per game can't reach the goal),
+//        text(it) the leg as you'd type it, row(it) its list item, check(legs) to send them to the slip, unit}
+function goalPanel(opts, redraw){
+  const box = el("div", {class:"goal"});
+  const num = (v, label, key) => {
+    const input = el("input", {type:"number", min:"1", step:"1", inputmode:"decimal", value:String(v), "aria-label":label});
+    input.onchange = () => { const n = Math.round(+input.value * 100) / 100; if (n > 0){ goal[key] = n; saveGoal(); redraw(); } else input.value = String(goal[key]); };
+    return input;
+  };
+  const target = goal.back / goal.stake;
+  box.append(el("div", {class:"bar-row pick-head"}, el("h3", {text:"Bet to a goal"})),
+    el("div", {class:"goal-in"},
+      el("label", {class:"field"}, el("span", {text:"I'll bet $"}), num(goal.stake, "Your bet in dollars", "stake")),
+      el("label", {class:"field"}, el("span", {text:"I want back $"}), num(goal.back, "The total you want back, in dollars", "back")),
+      el("small", {text: target > 1 ? `That needs odds of ${decToAmer(target)} (${fmt1(target)}x).` : "The amount back has to be more than the bet."})));
+  if (target <= 1.01) return box;
+  const pe = myApp && DFS.has(myApp);
+  let res = null, loose = false;
+  if (pe){        // pick'em: a fixed payout for N picks, so take the fewest picks that pay enough, likeliest first
+    const n = Object.keys(PICKEM_PAY).map(Number).find(k => PICKEM_PAY[k] >= target);
+    const on = opts.items.filter(it => it.c.app);
+    if (n){
+      const pl = buildParlays(on, n, 1, opts.groupOf, it => it.c.pid, null, it => it.p)[0];
+      if (pl) res = {legs: pl.legs, p: pl.p, dec: PICKEM_PAY[n]};
+    }
+    if (!res){
+      box.append(el("p", {class:"sub", text: n ? `${bookName(myApp)} hasn't posted ${n} of today's picks yet, so there's no ${n}-pick entry to make. Try a smaller payout, or pick another app above.`
+        : `${bookName(myApp)}'s biggest standard entry pays about ${PICKEM_PAY[6]}x (6 picks), so the most a $${goal.stake} entry gets back there is about ${money0(goal.stake * PICKEM_PAY[6])}.`}));
+      return box;
+    }
+  } else {
+    res = goalParlay(opts.items, target, opts.groupOf);
+    if (!res && opts.looseGroup){ res = goalParlay(opts.items, target, opts.looseGroup); loose = !!res; }
+    if (!res){
+      const most = goalMax(opts.items, opts.looseGroup || opts.groupOf);
+      box.append(el("p", {class:"sub", text: opts.items.length ? `Today's picks can't reach that: the most they pay together is about ${decToAmer(most)}, so a $${goal.stake} bet gets back about ${money0(goal.stake * most)}. Lower the amount you want back, or add a day above.`
+        : "No priced picks to build from yet."}));
+      return box;
+    }
+  }
+  const legs = res.legs, pay = goal.stake * res.dec, est = legs.filter(it => it.src === "est").length;
+  const fair = 1 / res.p, worth = res.p * pay;
+  const appName = myApp ? bookName(myApp) : null;
+  const card = el("div", {class:`parlay ${tier(res.p, legs.length)}`},
+    el("div", {class:"parlay-top"}, el("strong", {text:`${legs.length} leg${legs.length > 1 ? "s" : ""}, ${pe ? fmt1(res.dec) + "x" : decToAmer(res.dec)}`}), chancePill(res.p, legs.length)),
+    el("p", {class:"goal-sum", text:`Bet ${money0(goal.stake)}, get back about ${money0(pay)} if every leg hits. The model gives it a ${pct(res.p)} chance${res.p < 0.1 ? ", so most tickets like this lose" : ""}.`}),
+    el("ul", {}, ...legs.map(it => opts.row(it))),
+    el("div", {class:"parlay-foot"},
+      el("small", {text:`Fair odds ${toAmerican(res.p)}. The model values the ticket at about ${money0(worth)}${worth < goal.stake ? "; the app's cut is the rest" : ""}.${loose ? ` Some legs share a ${opts.unit}, which one leg per ${opts.unit} couldn't reach, so they lean on each other.` : ""}`}),
+      el("span", {class:"goal-btns"}, copyBtn(legs.map(it => appWords(opts.text(it))).join("\n"), appName ? `Copy for ${appName}` : "Copy"),
+        opts.check ? el("button", {class:"btn tiny", text:"Check in slip", onclick: () => opts.check(legs)}) : null)));
+  box.append(el("div", {class:"parlays"}, card));
+  const notes = [];
+  if (pe) notes.push(`${bookName(myApp)} entries pay a set multiple by number of picks; ${fmt1(res.dec)}x is the usual ${legs.length}-pick Power Play, but it varies by state and line, so check the app.`);
+  if (est) notes.push(`${est === legs.length ? "No app has" : `${est} of the legs ${est === 1 ? "has" : "have"} no`} posted price today, so ${est === 1 ? "its price is" : "those prices are"} estimated (marked ~). The real payout may differ.`);
+  notes.push(`Longer odds mean more legs or riskier ones: the likeliest way to reach ${decToAmer(target)} is shown. Lines move, so check each price before you bet.`);
+  box.append(el("p", {class:"sub", text: notes.join(" ")}));
+  return box;
+}
+// "only bets I can place": a pick is placeable when your app (or, with no app picked, any book or pick'em app) has posted it
+const offeredAnywhere = (sp, c) => !!(c.ok || c.mkt || (c.dfs && c.dfs.length) || propOffers(sp, c).length || c.app);
+const placeable = (sp, c) => myApp ? !!c.app : offeredAnywhere(sp, c);
+let onlyPlaceable = store.get("tradescale:only-placeable") !== false;
+// a game that has already started can't be bet before kickoff: hide its picks. Times are Eastern unless they carry a zone.
+function startTime(c){
+  const t = c.time;
+  if (t && String(t).includes("T")) return new Date(t);
+  if (!c.date || !t || !/^\d{1,2}:\d{2}/.test(t)) return null;
+  const m = +c.date.slice(5, 7), off = m >= 4 && m <= 10 ? "-04:00" : "-05:00";   // Eastern daylight or standard time, near enough
+  return new Date(`${c.date}T${String(t).slice(0, 5).padStart(5, "0")}:00${off}`);
+}
+const started = c => { const t = startTime(c); return !!t && t.getTime() <= Date.now(); };
 const gamesIn = (cands, gameOf) => new Set(cands.map(gameOf)).size;
 const sharesGame = (legs, gameOf) => gamesIn(legs, gameOf) < legs.length;
 
@@ -823,10 +962,26 @@ function bestPanel(b, sp){
   const chosen = days.length ? chosenDays(sp, days.map(x => x.date), def.length ? def : [days[0].date]) : [];
   const on = days.filter(x => chosen.includes(x.date)), byP = (x, y) => y.p - x.p;
   const v = on.length ? {picks: on.flatMap(x => x.picks).sort(byP), overs: on.flatMap(x => x.overs).sort(byP).slice(0, 6), games: on.reduce((n, x) => n + x.games, 0)} : null;
-  const picks = v ? v.picks.slice(0, 12) : b.picks, overs = v ? v.overs : (b.overs || []), nGames = v ? v.games : b.games;
+  // only games that haven't started, and (unless you turn it off) only bets your app, or some app, has actually posted
+  const fresh0 = list => appProps(sp, list.filter(c => !started(c)));
+  const all0 = fresh0(v ? v.picks : b.picks);
+  const canCheck = !!(odds && odds.props && odds.props[sp]) || all0.some(c => c.ok || c.mkt || (c.dfs || []).length);
+  const nPlace = all0.filter(c => placeable(sp, c)).length;
+  const filterOn = onlyPlaceable && canCheck && nPlace > 0;
+  const keep = list => filterOn ? list.filter(c => placeable(sp, c)) : list;
+  const picks = keep(all0).slice(0, 12), overs = keep(fresh0(v ? v.overs : (b.overs || []))), nGames = v ? v.games : b.games;
   const isDef = !v || (chosen.length === def.length && chosen.every(d => def.includes(d)));
   const title = isDef && !/^\d{4}-/.test(b.slate || "") ? slateName(b) : !v ? slateName(b) : on.length > 3 ? `${on.length} days` : on.map(x => dayName(x.date)).join(" + ");
   box.append(el("h2", {text:`Best bets: ${title}`}), dayPicker(sp, days, chosen, redraw, unit) || "", appsPicker(redraw));
+  if (canCheck){
+    const where = myApp ? bookName(myApp) : "an app";
+    const cb = el("input", {type:"checkbox", checked: onlyPlaceable ? "" : false});
+    cb.onchange = () => { onlyPlaceable = cb.checked; store.set("tradescale:only-placeable", onlyPlaceable); redraw(); };
+    const hidden = all0.length - nPlace;
+    box.append(el("label", {class:"check-row"}, cb, el("span", {text:` Only bets I can place on ${where}`}),
+      el("small", {text: !onlyPlaceable ? ` (off: showing every pick, ${hidden} not posted)` : nPlace === 0 ? ` (none of these picks is posted on ${where} yet, so all are shown)`
+        : hidden ? ` (${hidden} pick${hidden === 1 ? "" : "s"} not posted ${myApp ? "there" : "anywhere"} today hidden)` : ""})));
+  } else box.append(el("p", {class:"sub", text:"Today's app lines aren't in yet, so these picks can't be checked against what the apps offer. Check each one in your app."}));
   if (v && on.some(x => x.date !== days[0].date) && sp !== "nfl")
     box.append(el("p", {class:"sub", text:"Later days list only teams that don't play before then, since the model prices each team's next game. The rest show up once their earlier game is played."}));
   if (!picks.length){ box.append(el("p", {class:"empty", style:"margin:0", text: v ? "No picks for these days yet." : b.note || "No picks for this slate yet."})); return box; }
@@ -838,7 +993,7 @@ function bestPanel(b, sp){
   const byId = new Map([...b.picks, ...(b.extra || [])].map(c => [c.pid + ":" + c.key, c]));
   // build the parlays here at the chosen size, from the chosen days' picks (or the older one-slate pool)
   // with your app picked, its posted props move to its lines and go first
-  const pool = appProps(sp, v ? v.picks : (b.pool || [...b.picks.map(c => c.pid + ":" + c.key), ...(b.extra || []).map(c => c.pid + ":" + c.key)]).map(k => byId.get(k)).filter(Boolean));
+  const pool = keep(fresh0(v ? v.picks : (b.pool || [...b.picks.map(c => c.pid + ":" + c.key), ...(b.extra || []).map(c => c.pid + ":" + c.key)]).map(k => byId.get(k)).filter(Boolean)));
   const gameOf = c => [c.team, c.opp].sort().join("-") + c.date;
   // one leg per game first; past the number of games, more players from the same games (never both fighters to win)
   const games = gamesIn(pool, gameOf), maxLegs = Math.min(MAX_LEGS, new Set(pool.map(c => c.pid)).size);
@@ -864,6 +1019,15 @@ function bestPanel(b, sp){
     });
     box.append(grid);
   } else box.append(el("p", {class:"sub", text: maxLegs < 2 ? `Not enough picks on ${on.length > 1 ? "these days" : "this slate"} for a parlay.` : "No parlays for this slate."}));
+  // bet to a goal: your stake and the payout you want, built from the same picks at real prices where posted
+  box.append(goalPanel({
+    items: pool.map(c => propPriced(sp, c)).filter(Boolean),
+    groupOf: it => gameOf(it.c), looseGroup: sp === "ufc" ? null : it => it.c.pid, unit,
+    text: it => `${it.c.name} ${pickText({...it.c, line: it.line}, sp)}`,
+    row: it => el("li", {}, el("button", {class:"linkish", text:it.c.name, onclick: () => openPick({...it.c, line: it.line})}),
+      el("span", {text:` ${appWords(pickText({...it.c, line: it.line}, sp))}`}),
+      el("small", {text:` ${vsAt(it.c.home)} ${it.c.opp}, ${pct(it.p)}, ${it.src === "est" ? "~" + amer(EST_PRICE) : myApp && DFS.has(myApp) ? bookName(myApp) : `${decToAmer(it.dec)}${it.src === "book" && it.b ? " at " + bookName(it.b) : ""}`}`})),
+    check: legs => checkParlay(legs.map(it => ({...it.c, line: it.line, p: it.p})), sp)}, redraw));
   const pickList = list => {
     const ul = el("ol", {class:"picks"});
     list.forEach(c => {
@@ -1063,7 +1227,7 @@ function renderGames(d, sp){
   }
   if (gameView.open){ const g = d.games.find(x => x.id === gameView.open); if (g) app.append(gamePanel(d, sp, g)); }
   // with your app picked, each bet it has posted moves to its line and price (and goes first in the parlay)
-  const all = list.flatMap(g => gameBets(d, g)).map(b => { const o = appGame(d, sp, b); return o ? {...b, line: o.line != null ? o.line : b.line, p: o.p, odds: o.price, book: true, app: o} : b; });
+  const all = list.filter(g => !g.start || new Date(g.start).getTime() > Date.now()).flatMap(g => gameBets(d, g)).map(b => { const o = appGame(d, sp, b); return o ? {...b, line: o.line != null ? o.line : b.line, p: o.p, odds: o.price, book: true, app: o} : b; });
   const top = (pred, n) => all.filter(b => b.p > 0.5 && pred(b)).sort((a, b) => b.p - a.p).slice(0, n);   // the side the model favors
   const spreads = top(b => b.market === "spread" && b.book, 8), totals = top(b => b.market === "total" && b.book, 6);
   const mls = top(b => b.market === "ml", 8);
@@ -1096,6 +1260,14 @@ function renderGames(d, sp){
       el("div", {class:"parlay-foot"}, el("small", {text:`Fair odds ${toAmerican(p)}. ${sharesGame(legs, b => b.g.id) ? "Some games carry two legs." : "One leg per game."}`}),
         el("button", {class:"btn tiny", text:"Check in slip", onclick: () => addBets(d, sp, legs, true)})))));
   }
+  // bet to a goal from the bets the model favors; with today's prices in, only bets an app has posted (yours, if picked)
+  const priced = good.filter(b => !odds || !odds.games || !odds.games[sp] || (myApp && !DFS.has(myApp) ? b.app : gameOffers(d, sp, b).length || b.odds != null));
+  box.append(goalPanel({
+    items: priced.map(b => gamePriced(d, sp, b)), groupOf: it => it.c.g.id, looseGroup: null, unit: "game",
+    text: it => `${betText(d, it.line !== undefined && it.line !== null ? {...it.c, line: it.line} : it.c)} (${matchup(d, it.c.g)})`,
+    row: it => el("li", {}, el("button", {class:"linkish", text:betText(d, it.line != null ? {...it.c, line: it.line} : it.c), onclick: () => openGame(d, sp, it.c.g)}),
+      el("small", {text:` ${matchup(d, it.c.g)}, ${pct(it.p)}, ${it.src === "est" ? "~" + amer(-110) : decToAmer(it.dec) + (it.src === "book" && it.b ? " at " + bookName(it.b) : "")}`})),
+    check: legs => addBets(d, sp, legs.map(it => ({...it.c, line: it.line != null ? it.line : it.c.line, p: it.p})), true)}, redraw));
   const pickList = (bs, why) => el("ol", {class:"picks"}, ...bs.map(b => el("li", {class:"pick"}, chancePill(b.p),
     el("div", {}, el("button", {class:"linkish", text:betText(d, b), onclick: () => openGame(d, sp, b.g)}),
       el("div", {class:"pick-line", text:matchup(d, b.g)}), el("small", {text:`${kickoff(b.g.start)}. ${why(b)}`}), gameBooks(d, sp, b) || ""),
@@ -1386,6 +1558,29 @@ function chartPanel(all, key, line, side){
 const nowTag = () => FOOTBALL.includes(sport) ? "This week" : sport === "ufc" ? "Next fight" : "Next game";
 const ordinal = n => n + (["th","st","nd","rd"][(n % 100 - 20) % 10] || ["th","st","nd","rd"][n % 100] || "th");
 
+// what the trained model knows about this game beyond his numbers: the starting QB, the weather, teammates ruled out, rest
+function contextLines(ng){
+  if (!ng) return [];
+  const out = [];
+  if (sport === "nfl" && ng.qbn){
+    const was = ng.qb_was && ng.qb_was !== ng.qb;
+    out.push(["Quarterback", `${ng.qbn} expected to start${was ? " (the listed starter is ruled out)" : ""}. The model rates his recent passing and how often this player has played with him.`]);
+  }
+  if (sport === "nfl"){
+    if (ng.roof === "dome") out.push(["Weather", "Indoors, so no weather."]);
+    else if (ng.tp != null || ng.wd != null){
+      const bits = [ng.tp != null ? `${ng.tp}°F` : null, ng.wd != null ? `wind ${ng.wd} mph` : null,
+        ng.sn > 0.2 ? `snow ${fmt1(ng.sn)} cm` : ng.pr > 0.2 ? `rain ${fmt1(ng.pr)} mm` : "dry"].filter(Boolean);
+      out.push(["Weather", `Kickoff forecast: ${bits.join(", ")}.${ng.wd >= 15 ? " Strong wind usually cuts passing and kicking." : ""}${ng.sn > 0.2 || ng.pr > 2 ? " Wet weather tends to mean more running." : ""}`]);
+    } else out.push(["Weather", "Outdoors; the forecast isn't in yet (it fills in about two weeks out)."]);
+  }
+  const o = player.out;
+  if (o && o.who && o.who.length)
+    out.push(["Teammates out", `${o.who.join(", ")} ${o.who.length > 1 ? "are" : "is"} ruled out, leaving about ${fmt1(o.vo)} ${sport === "nfl" ? "targets and carries" : sport === "nhl" ? "minutes of ice time" : "minutes"} a game to go around${o.vp ? `, ${fmt1(o.vp)} of it at his position` : ""}.`]);
+  if (ng.rest != null && ng.orest != null && sport === "nfl" && Math.abs(ng.rest - ng.orest) >= 3)
+    out.push(["Rest", `${player.team} has ${ng.rest} days of rest, ${ng.opp} has ${ng.orest}.`]);
+  return out;
+}
 function whyPanel(pr, key, ng, opp){
   const panel = el("section", {class:"panel"}, el("h2", {text:"How the projection is built"}));
   const rows = [
@@ -1402,12 +1597,16 @@ function whyPanel(pr, key, ng, opp){
     el("div", {}, el("strong", {text:t}), el("small", {text:d})),
     f == null ? el("span", {class:"chip", text:"base"}) : el("span", {class:`chip ${f > 1.005 ? "up" : f < 0.995 ? "down" : ""}`, text:signPct(f)}),
     el("span", {class:"v", text: pr.binary ? pct(Math.min(1, v)) : pr.count ? fmt1(v) : String(Math.round(v))}))));
+  const ctx = contextLines(ng);
+  const ctxEl = !ctx.length ? null : [el("h3", {text:"Game context the model reads", style:"margin:18px 0 4px"}),
+    el("ul", {class:"why-list"}, ...ctx.map(([t, d]) => el("li", {}, el("div", {}, el("strong", {text:t}), el("small", {text:d})), el("span"), el("span"))))];
   const mlSec = trainedPanel(key);
   panel.append(ul, el("p", {class:"why", style:"margin-top:10px", text: pr.binary
     ? "This is a yes-or-no prop, so the chance is his own rate, adjusted for the opponent and kept between 5% and 95% so a short record can't make it a sure thing."
     : pr.count
     ? `This stat is modeled as a count. His games swing ${pr.disp > 1.15 ? "more than a steady rate would explain, so the odds are spread wider to match" : "about as much as a steady rate would, so it's priced like one"}.`
     : `This stat uses a bell curve centered on the projection, with a spread of about ${fmt1(pr.sd)} based on how much his games actually swing.`}));
+  if (ctxEl) panel.append(...ctxEl);
   if (mlSec) panel.append(...mlSec);
   return panel;
 }

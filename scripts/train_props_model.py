@@ -77,9 +77,12 @@ GROUPS = {
     "The line vs his history": ["line", "line_gap", "line_ratio", "hit10", "hit20", "hit_w"],
     "Opponent": ["opp_ratio", "opp_n"],
     "Home or away": ["home"],
-    "Rest and schedule": ["rest", "gap", "post"],
+    "Rest and schedule": ["rest", "rest_edge", "gap", "post"],
     "Role and minutes": ["use_l5", "use_trend", "starter", "n_prior", "cur_n"],
     "Game script": ["sp", "total", "imp", "dome", "div"],
+    "Weather": ["wx_temp", "wx_wind", "wx_rain", "wx_snow"],
+    "Quarterback": ["qb_same", "qb_anya", "qb_starts"],
+    "Teammates out": ["mates_out", "mates_out_new", "mates_pos_out", "mates_pos_new"],
     "Fight length": ["sched"],
     "Prop type": ["stat"],
 }
@@ -87,6 +90,8 @@ FEATURES = [f for fs in GROUPS.values() for f in fs]
 GROUP_OF = {f: g for g, fs in GROUPS.items() for f in fs}
 # The chance of the Over can only go down as the line goes up.
 MONOTONE = {"line": -1, "line_gap": -1, "line_ratio": -1, "form_p": 1, "hit10": 1, "hit20": 1, "hit_w": 1}
+# per-game context the NFL builder writes (weather, opponent's rest, starting QB); stored as c_<key>
+CTX_KEYS = ["tp", "wd", "pr", "sn", "ors", "qb"]
 MIN_PRIOR = 3          # same as the page: no projection with fewer than 3 games
 
 
@@ -157,7 +162,10 @@ def load(sport):
             rows.append({"pid": pid, "grp": grp, "i": i, "s": int(g["s"]), "d": g["d"], "o": g.get("o"), "tm": g.get("tm"),
                          "home": g.get("h"), "rest": g.get("rs"), "post": g.get("post", 0), "st": g.get("st"),
                          "sp": g.get("sp"), "total": g.get("t"), "dome": None if g.get("r") is None else int(g.get("r") == "dome"),
-                         "div": g.get("dv"), "sched": g.get("sr"), **{f"x_{k}": v for k, v in g["x"].items()}})
+                         "div": g.get("dv"), "sched": g.get("sr"),
+                         # NFL context (update_props.py): weather, opponent rest, the starting QB; teammates out (all team sports)
+                         **{"c_" + k: g.get(k) for k in CTX_KEYS}, "c_vo": g.get("vo") or 0.0, "c_vp": g.get("vp") or 0.0,
+                         **{f"x_{k}": v for k, v in g["x"].items()}})
     G = pd.DataFrame(rows)
     stats = sorted(c[2:] for c in G.columns if c.startswith("x_"))
     for k in stats:
@@ -306,7 +314,89 @@ def player_history(vals, seasons, target_season):
     return out
 
 
-def build_rows(sport, cfg, index, docs, G, stats, T, opp, lg, n_ev, serving_season, train=True):
+def qb_table(G):
+    """Each QB's games in order, for his adjusted net yards per attempt ((yards + 20 TD - 45 INT) / attempts) before any date."""
+    if "att" not in G or "pyd" not in G:
+        return {}
+    q = G[G["att"] >= 5].sort_values("d")
+    num = q["pyd"] + 20 * q.get("ptd", 0) - 45 * q.get("int", 0)
+    q = q.assign(num=num)
+    lg = float(q["num"].sum() / max(q["att"].sum(), 1)) if len(q) else 6.0
+    out = {"_lg": lg}
+    for pid, sub in q.groupby("pid"):
+        out[pid] = (pd.to_datetime(sub["d"]).to_numpy(), np.cumsum(sub["num"].to_numpy(float)), np.cumsum(sub["att"].to_numpy(float)))
+    return out
+
+
+def qb_quality(QB, qid, when):
+    """(ANY/A over his last 16 starts before `when`, shrunk toward the league with 150 attempts, starts before then)."""
+    lg = QB.get("_lg", 6.0)
+    h = QB.get(qid) if isinstance(qid, str) else None
+    if h is None:
+        return lg - 1.0, 0.0           # no NFL starts in the data: a backup or a rookie, rated below average
+    j = int(np.searchsorted(h[0], np.datetime64(when)))
+    if j == 0:
+        return lg - 1.0, 0.0
+    i0 = max(0, j - 16)
+    num = h[1][j - 1] - (h[1][i0 - 1] if i0 else 0)
+    att = h[2][j - 1] - (h[2][i0 - 1] if i0 else 0)
+    return (num + lg * 150) / (att + 150), float(min(j, 50))
+
+
+def context_features(P, train, ng=None, doc=None, QB=None):
+    """Weather, quarterback, opponent's rest and teammates-out features for each row (or the next game)."""
+    n = len(P)
+    col = lambda c: pd.to_numeric(P[c], errors="coerce").to_numpy(float) if c in P else np.full(n, np.nan)
+    dome = col("dome")
+    if train:
+        tp, wd, pr, sn = col("c_tp"), col("c_wd"), col("c_pr"), col("c_sn")
+        rows = {"orest": col("c_ors")}
+        qbs = P["c_qb"].to_numpy(object) if "c_qb" in P else np.full(n, None, object)
+        vo, vp = col("c_vo"), col("c_vp")
+        dates = P["d"].to_numpy()
+    else:
+        g = lambda k: np.array([ng.get(k) if ng.get(k) is not None else np.nan], float)
+        dome = np.array([float(ng.get("roof") == "dome") if ng.get("roof") else np.nan])
+        tp, wd, pr, sn = g("tp"), g("wd"), g("pr"), g("sn")
+        rows = {"orest": g("orest")}
+        qbs = np.array([ng.get("qb")], object)
+        out = (doc or {}).get("out") or {}
+        vo, vp = np.array([float(out.get("vo") or 0)]), np.array([float(out.get("vp") or 0)])
+        dates = np.array([ng["date"]])
+    indoor = dome == 1
+    f = {"wx_temp": np.where(indoor, 70.0, tp), "wx_wind": np.where(indoor, 0.0, wd),
+         "wx_rain": np.where(indoor, 0.0, pr), "wx_snow": np.where(indoor, 0.0, sn), **rows}
+    # QB: is this his usual starter (share of his last 6 games with the same QB) and how good that QB has been
+    hist = P["c_qb"].to_numpy(object) if "c_qb" in P else np.full(n, None, object)
+    same, anya, starts = np.full(len(qbs), np.nan), np.full(len(qbs), np.nan), np.full(len(qbs), np.nan)
+    have_qb = QB is not None and len(QB) > 1
+    for i, q in enumerate(qbs):
+        end = i if train else n
+        prev = [x for x in hist[max(0, end - 6):end] if isinstance(x, str)]
+        if isinstance(q, str) and prev:
+            same[i] = sum(x == q for x in prev) / len(prev)
+        if isinstance(q, str) and have_qb:
+            anya[i], starts[i] = qb_quality(QB, q, dates[i])
+    f.update({"qb_same": same, "qb_anya": anya, "qb_starts": starts})
+    # teammates out: their usage missing from this game, and how much more is missing than in his recent games
+    # (a starter who has been out for weeks is already in his recent numbers)
+    if train:
+        def new_vs_recent(v):
+            pad = np.concatenate([np.full(4, np.nan), v])
+            with np.errstate(invalid="ignore"), warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                prior = np.array([np.nanmean(pad[i:i + 4]) if np.isfinite(pad[i:i + 4]).any() else 0.0 for i in range(n)])
+            return v - prior
+        f.update({"mates_out": vo, "mates_out_new": new_vs_recent(vo), "mates_pos_out": vp, "mates_pos_new": new_vs_recent(vp)})
+    else:
+        hvo, hvp = col("c_vo"), col("c_vp")
+        rv = float(np.nanmean(hvo[-4:])) if n else 0.0
+        rp = float(np.nanmean(hvp[-4:])) if n else 0.0
+        f.update({"mates_out": vo, "mates_out_new": vo - rv, "mates_pos_out": vp, "mates_pos_new": vp - rp})
+    return f
+
+
+def build_rows(sport, cfg, index, docs, G, stats, T, opp, lg, n_ev, serving_season, train=True, QB=None):
     """Training rows (every past game, a few lines each) when train=True, else rows for each player's next game
     across a grid of lines."""
     damp, cap = cfg["damp"]
@@ -343,6 +433,7 @@ def build_rows(sport, cfg, index, docs, G, stats, T, opp, lg, n_ev, serving_seas
             gap = np.array([(next_date - dates[-1]).astype("timedelta64[D]").astype(float)])
             o_now, l_now, oev_now = opponent_now(T, grp, ng["opp"], tseason)
             o_allow, l_allow, oev = o_now[None, :], l_now[None, :], np.array([float(oev_now)])
+        cf = context_features(P, train, ng, doc, QB)
         rows_idx = np.arange(n) if train else np.array([n])
         st = P["st"].to_numpy(float)
         use_keys = [u for u in cfg["usage"] if u in S]
@@ -455,6 +546,8 @@ def build_rows(sport, cfg, index, docs, G, stats, T, opp, lg, n_ev, serving_seas
                     "sp": ctx["sp"][ci], "total": ctx["total"][ci],
                     "imp": (ctx["total"][ci] + np.nan_to_num(ctx["sp"][ci])) / 2, "dome": ctx["dome"][ci], "div": ctx["div"][ci],
                     "sched": ctx["sched"][ci],
+                    "rest_edge": np.minimum(ctx["rest"][ci], 14) - np.minimum(cf["orest"][ci], 14),
+                    **{k: v[ci] for k, v in cf.items() if k != "orest"},
                 }
                 m = len(sel)
                 out.append({c: (v if isinstance(v, np.ndarray) and v.shape == (m,) else np.full(m, v)) for c, v in f.items()})
@@ -521,7 +614,8 @@ def train_sport(sport, lgb):
         serving_season += 1
     T = opponent_tables(G, stats, cfg["K"])
     opp, lg, n_ev = opponent_features(G, T)
-    D = build_rows(sport, cfg, index, docs, G, stats, T, opp, lg, n_ev, serving_season, train=True)
+    QB = qb_table(G) if sport == "nfl" else None
+    D = build_rows(sport, cfg, index, docs, G, stats, T, opp, lg, n_ev, serving_season, train=True, QB=QB)
     D = D[~D["push"]].reset_index(drop=True)
     cats = sorted(D["stat"].unique())
     # time split: most recent 20% of game dates are the test set, the 10% before that stops training early
@@ -575,7 +669,7 @@ def train_sport(sport, lgb):
     importance = sorted(([g, round(v / tot, 3)] for g, v in imp.items() if v > 0), key=lambda r: -r[1])
 
     # next-game predictions on a grid of lines, written into each player's file
-    S = build_rows(sport, cfg, index, docs, G, stats, T, opp, lg, n_ev, serving_season, train=False) if beats else None
+    S = build_rows(sport, cfg, index, docs, G, stats, T, opp, lg, n_ev, serving_season, train=False, QB=QB) if beats else None
     written = 0
     if S is not None and len(S):
         X = dataset(S, None, cats)

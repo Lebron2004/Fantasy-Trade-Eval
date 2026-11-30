@@ -144,6 +144,19 @@ def build_sport(sport, df, cfg, nxt, season_cur, season_names, extra_players=Non
         team_seasons.setdefault(pid_, set()).add((int(s), t))
     recent = played[played["season"] >= cur_s - cfg.get("recent_seasons", 1)]
     usage = recent.groupby(["pid", "team"])[cfg["usage"]].sum()
+    # each player's usage (minutes, ice time) per game over his last 8 games before a date, for teammates who sit out
+    use_hist = {pid_: (g_["date"].astype(str).to_numpy(), g_[cfg["usage"]].to_numpy(float))
+                for pid_, g_ in played.sort_values("date").groupby("pid")}
+
+    def mate_use(mid, day):
+        h = use_hist.get(mid)
+        if h is None:
+            return 0.0
+        j = int(np.searchsorted(h[0], str(day)))
+        last = h[1][max(0, j - 8):j]
+        return float(last.mean()) if len(last) else 0.0
+    # ruled out today (the daily players file's injury tag), by name
+    hurt = {norm(r[1]) for r in daily_players(sport) if len(r) > 6 and r[6] in ("Out", "IR", "O", "Suspended")}
 
     # who to include: the daily roster file decides current team and full name when available
     roster = extra_players or {}
@@ -202,12 +215,24 @@ def build_sport(sport, df, cfg, nxt, season_cur, season_names, extra_players=Non
                     if m["pid"] in present.get((g, t), set()):
                         mp |= 1 << i
             row["mp"], row["me"] = mp, me
+            vo = vp = 0.0       # usage missing from this game: minutes (or ice time) per game of the teammates who sat
+            for i, m in enumerate(mates):
+                if me >> i & 1 and not mp >> i & 1:
+                    u = mate_use(m["pid"], r.date)
+                    vo += u
+                    vp += u if m["grp"] == p["grp"] else 0
+            if vo:
+                row["vo"], row["vp"] = round(vo, 1), round(vp, 1)
             log.append(row)
         w = cfg["composite"].get(p["grp"], {})
         cur_rows = ps[ps["season"] == cur_s]
         base = cur_rows if len(cur_rows) >= 3 else ps.tail(15)
         score = float(sum(base[k].mean() * wt for k, wt in w.items())) if len(base) else 0.0
-        doc = {"id": str(pid_), "name": p["name"], "team": team, "pos": p["pos"], "grp": p["grp"],
+        out_now = [m for m in mates if norm(m["name"]) in hurt]
+        nxt_out = {"vo": round(sum(mate_use(m["pid"], "9999") for m in out_now), 1),
+                   "vp": round(sum(mate_use(m["pid"], "9999") for m in out_now if m["grp"] == p["grp"]), 1),
+                   "who": [m["name"] for m in out_now]} if out_now else None
+        doc = {"id": str(pid_), "name": p["name"], "team": team, "pos": p["pos"], "grp": p["grp"], "out": nxt_out,
                "headshot": p["headshot"] if isinstance(p["headshot"], str) else None,
                "log": log, "mates": [{"id": str(m["pid"]), "name": m["name"], "pos": m["pos"]} for m in mates], "scheme": {}}
         with open(os.path.join(tmp, f"{pid_}.json"), "w", encoding="utf-8") as f:

@@ -228,6 +228,10 @@ def build_sport(sport):
                 team_dates.setdefault(g["tm"], set()).add(g["d"])
     cutoff = (date.fromisoformat(latest) - timedelta(days=STALE_DAYS[sport])).isoformat() if season_on else ""
 
+    # games the apps have posted props for today (any book or pick'em app): there, a pick must be a prop that's
+    # actually offered, so nobody is told to bet a player no app lists (out, inactive, or just not posted)
+    posted_teams = {doc["team"] for doc, _ in docs if odds_norm(doc["name"]) in mkt_props}
+    checked = lambda t: t in posted_teams or (upcoming.get(t) or {}).get("opp") in posted_teams
     cands, overs, every = [], [], []
     for doc, log in docs:
         grp = doc.get("grp") or doc.get("pos")
@@ -253,6 +257,8 @@ def build_sport(sport):
             if len(vals) < 5:
                 continue
             rows = (mkt_props.get(odds_norm(doc["name"])) or {}).get(key)
+            if not rows and checked(doc["team"]):
+                continue          # the apps posted this game's props and this one isn't among them
             mk = market_line(rows) if rows else None
             pm = model_over(doc, sport, key, mk["line"]) if mk else None
             if pm is None:
@@ -285,6 +291,8 @@ def build_sport(sport):
             mine.append({"pid": doc["id"], "name": doc["name"], "team": doc["team"], "grp": grp, "opp": ng["opp"],
                          "home": ng.get("home"), "date": ng["date"], "time": ng.get("time"), "key": key, "line": line,
                          "side": side, "p": round(p, 3), "l10": [hits, len(last10)], "why": why})
+            if rows:
+                mine[-1]["ok"] = 1      # posted by at least one app today
             if mk:     # pm/pk: the model's and the books' chance of the over at this line (pk null: pick'em line only)
                 mine[-1]["mkt"] = {"pm": round(pm, 3), "pk": None if mk["pk"] is None else round(mk["pk"], 3),
                                    "nb": mk["nb"], "w": round(w, 2)}
@@ -394,7 +402,7 @@ def write_sgp(sport, upcoming, every):
             continue
         seen.add(k)
         games[key]["legs"].append({f: c[f] for f in ("pid", "name", "team", "grp", "key", "line", "side", "p", "l10", "opp", "home", "date",
-                                                     "mkt", "dfs") if f in c})
+                                                     "mkt", "dfs", "ok", "time") if f in c})
     out = {"updated": datetime.now(timezone.utc).isoformat(timespec="minutes"), "teams": teams, "games": games}
     with open(os.path.join(PROPS, sport, "sgp.json"), "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
