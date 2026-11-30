@@ -625,7 +625,8 @@ function appProp(sp, c, app = myApp){
     return d && d[2] != null ? {b: app, line: d[1], price: null, p: d[2], link: null, pm: null} : null;
   }
   const price = over ? r[2] : r[3];
-  if (!DFS.has(app) && price == null) return null;
+  // a book row with no prices at all is a line-only feed (DraftKings via ESPN): posted, price unknown
+  if (!DFS.has(app) && price == null && (r[2] != null || r[3] != null)) return null;
   let p = r[1] === c.line ? c.p : null;
   if (p == null && r[4] != null) p = atBookLine(c, side(r[4]));
   if (p == null) return null;
@@ -663,6 +664,8 @@ function appParlay(legs, sameGame){
     const p = on.reduce((x, l) => x * l.o.p, 1);
     if (pe) head = [el("strong", {text:`${name}: ${legs.length} picks`}),
       el("small", {text:` all at ${poss(name)} lines. Fair payout ${(1 / p).toFixed(1)}x, so it's worth playing if ${name} pays more than that.`})];
+    else if (on.some(l => l.o.price == null)) head = [el("strong", {text:`${name}: ${legs.length} legs`}),
+      el("small", {text:` all at ${poss(name)} lines. Some of its prices aren't in the free feed, so check the payout in the app.`})];
     else {
       const dec = on.reduce((x, l) => x * decOdds(l.o.price), 1);
       head = [el("strong", {text:`${name} ${decToAmer(dec)}`}),
@@ -809,6 +812,7 @@ function goalMax(items, groupOf, maxLegs = MAX_LEGS){
 function propPriced(sp, c){
   if (myApp && DFS.has(myApp)) return c.app ? {c, p: c.app.p, dec: 2, line: c.app.line, src: "app", b: myApp} : null;
   if (myApp && c.app && c.app.price != null) return {c, p: c.app.p, dec: decOdds(c.app.price), line: c.app.line, src: "app", b: myApp};
+  if (myApp && c.app) return {c, p: c.app.p, dec: decOdds(EST_PRICE), line: c.app.line, src: "app", b: myApp};
   const offers = propOffers(sp, c).filter(o => o.p != null);
   const o = myApp ? offers.find(x => x.b === myApp) : offers[0];
   if (o) return {c, p: o.p, dec: decOdds(o.price), line: o.line, src: o.b === myApp ? "app" : "book", b: o.b};

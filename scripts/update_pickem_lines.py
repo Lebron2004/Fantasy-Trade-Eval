@@ -22,6 +22,7 @@ Run after update_odds.py, before the second best_bets.py (and on its own in the 
 Standard library only.
 """
 import json, os, re, sys, time, urllib.error, urllib.request
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 
@@ -41,18 +42,21 @@ STAT = {
             "passingcompletions": "cmp", "rushyards": "ruyd", "rushingyards": "ruyd", "rushyds": "ruyd",
             "receivingyards": "reyd", "recyards": "reyd", "receivingyds": "reyd", "receptions": "rec",
             "rushrecyds": "ruyd+reyd", "rushrecyards": "ruyd+reyd", "rushingreceivingyards": "ruyd+reyd",
-            "rushandreceivingyards": "ruyd+reyd", "rushingandreceivingyards": "ruyd+reyd", "rushreceivingyards": "ruyd+reyd"},
+            "rushandreceivingyards": "ruyd+reyd", "rushingandreceivingyards": "ruyd+reyd", "rushreceivingyards": "ruyd+reyd",
+            "passingcompletions": "cmp", "passcompletion": "cmp", "passingtouchdownpasses": "ptd", "touchdownpasses": "ptd"},
     "nba": {"points": "pts", "rebounds": "reb", "assists": "ast", "ptsrebsasts": "pts+reb+ast", "pointsreboundsassists": "pts+reb+ast",
             "pra": "pts+reb+ast", "ptsrebs": "pts+reb", "pointsrebounds": "pts+reb", "pr": "pts+reb", "ptsasts": "pts+ast",
             "pointsassists": "pts+ast", "pa": "pts+ast", "rebsasts": "reb+ast", "reboundsassists": "reb+ast", "ra": "reb+ast",
             "3ptmade": "fg3", "threepointersmade": "fg3", "3pointersmade": "fg3", "threes": "fg3", "3pointfieldgoalsmade": "fg3",
-            "threepointfieldgoalsmade": "fg3", "3ptfieldgoalsmade": "fg3", "madethrees": "fg3", "3pm": "fg3"},
+            "threepointfieldgoalsmade": "fg3", "3ptfieldgoalsmade": "fg3", "madethrees": "fg3", "3pm": "fg3",
+            "3pointfieldgoals": "fg3", "threepointfieldgoals": "fg3", "3pointers": "fg3", "threepointers": "fg3", "pointsreboundsassists": "pts+reb+ast",
+            "pointsassistsrebounds": "pts+reb+ast", "3pt": "fg3"},
     "nhl": {"shotsongoal": "sog", "shots": "sog", "sog": "sog", "points": "pts", "hits": "hit"},
     "mlb": {"hits": "h", "totalbases": "tb", "bases": "tb", "hitsrunsrbis": "h+r+rbi", "hitsrunsrbi": "h+r+rbi",
             "pitcherstrikeouts": "k", "strikeouts": "k", "strikeoutsthrown": "k", "pitchingouts": "outs", "pitchouts": "outs",
             "outs": "outs", "outsrecorded": "outs", "hitsallowed": "ha", "pitcherhitsallowed": "ha"},
 }
-FILLER = re.compile(r"\b(total|player|o/?u|over/?under|alt|alternate|game)\b")
+FILLER = re.compile(r"\([^)]*\)|\b(total|player|o/?u|over/?under|alt|alternate|game|and|made)\b")
 APP_NAME = {"prizepicks": "PrizePicks", "underdog": "Underdog", "sleeper": "Sleeper"}
 
 
@@ -168,7 +172,7 @@ def espn_line(item):
 
 def espn(sport, found, report):
     events = espn_events(sport)
-    names, rosters, n, unmapped, sample = {}, set(), 0, {}, None
+    names, rosters, n, unmapped, sample, lines = {}, set(), 0, {}, None, {}
     providers_seen = {}
     for eid, cid, teams in events[:16]:
         base = f"{CORE}{ESPN_LEAGUE[sport].replace('/', '/leagues/')}/events/{eid}/competitions/{cid}/odds"
@@ -227,13 +231,16 @@ def espn(sport, found, report):
                 if not who or line is None:
                     sample = sample or it
                     continue
-                cur = found.setdefault((sport, norm(who), key), {}).get(book)
-                # several lines for one prop (alternates): keep the one priced closest to even
-                even = abs(abs(po or 200) - 110) + abs(abs(pu or 200) - 110)
-                if cur is None or even < cur[3]:
-                    found[(sport, norm(who), key)][book] = (line, po, pu, even, who)
-                    n += cur is None
+                lines.setdefault((norm(who), key, book, who), []).append(line)
             break      # one sportsbook per game is enough to know what's posted
+    # ESPN lists each side of a prop as its own row, without saying which; the main line is the one posted on both
+    # sides (most rows), and the feed's prices can't be tied to a side, so the row keeps the line only
+    for (nm, key, book, who), ls in lines.items():
+        c = Counter(ls)
+        top = max(c.values())
+        tied = sorted(l for l in c if c[l] == top)
+        found.setdefault((sport, nm, key), {})[book] = (tied[len(tied) // 2], None, None, 0, who)
+        n += 1
     if CHECK:
         print(f"  espn {sport}: {len(events)} upcoming games, providers {providers_seen}")
         if unmapped:
@@ -261,7 +268,7 @@ def prizepicks(sport, found):
                 errs.append(f"{host} {str(e)[11:40]}")
         if data is not None:
             break
-        time.sleep(8 * (attempt + 1))
+        time.sleep(15 * (attempt + 1))
     if data is None:
         raise RuntimeError("; ".join(errs[-4:]))
     names = {i["id"]: i.get("attributes", {}).get("name") for i in data.get("included", []) if i.get("type") in ("new_player", "player")}
@@ -378,7 +385,7 @@ def main():
             sources.append("PrizePicks")
         except Exception as e:
             print(f"lines: PrizePicks {sport} skipped ({str(e)[:140]})")
-        time.sleep(5)       # one league at a time, spaced out (a burst gets 429s)
+        time.sleep(8)       # one league at a time, spaced out (a burst gets 429s)
     for name, fn in (("Underdog", underdog), ("Sleeper", sleeper)):
         try:
             print(f"lines: {name} {fn(found)} props")
