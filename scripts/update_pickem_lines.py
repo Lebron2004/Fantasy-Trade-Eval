@@ -50,13 +50,14 @@ STAT = {
             "3ptmade": "fg3", "threepointersmade": "fg3", "3pointersmade": "fg3", "threes": "fg3", "3pointfieldgoalsmade": "fg3",
             "threepointfieldgoalsmade": "fg3", "3ptfieldgoalsmade": "fg3", "madethrees": "fg3", "3pm": "fg3",
             "3pointfieldgoals": "fg3", "threepointfieldgoals": "fg3", "3pointers": "fg3", "threepointers": "fg3", "pointsreboundsassists": "pts+reb+ast",
-            "pointsassistsrebounds": "pts+reb+ast", "3pt": "fg3"},
+            "pointsassistsrebounds": "pts+reb+ast", "3pt": "fg3", "assistsrebounds": "reb+ast"},
     "nhl": {"shotsongoal": "sog", "shots": "sog", "sog": "sog", "points": "pts", "hits": "hit"},
     "mlb": {"hits": "h", "totalbases": "tb", "bases": "tb", "hitsrunsrbis": "h+r+rbi", "hitsrunsrbi": "h+r+rbi",
             "pitcherstrikeouts": "k", "strikeouts": "k", "strikeoutsthrown": "k", "pitchingouts": "outs", "pitchouts": "outs",
             "outs": "outs", "outsrecorded": "outs", "hitsallowed": "ha", "pitcherhitsallowed": "ha"},
 }
 FILLER = re.compile(r"\([^)]*\)|\b(total|player|o/?u|over/?under|alt|alternate|game|and|made)\b")
+BOOK_NAME = {"draftkings": "DraftKings", "espnbet": "ESPN BET", "fanduel": "FanDuel", "betmgm": "BetMGM"}
 APP_NAME = {"prizepicks": "PrizePicks", "underdog": "Underdog", "sleeper": "Sleeper"}
 
 
@@ -206,7 +207,7 @@ def espn(sport, found, report):
             book = re.sub(r"[^a-z0-9]", "", (providers_seen.get(pid) or "espnbet").lower()) or "espnbet"
             if book.isdigit():
                 book = {"58": "espnbet", "100": "draftkings"}.get(book, "espn" + book)
-            report["books"][book] = providers_seen.get(pid) if not str(providers_seen.get(pid, "")).isdigit() else book
+            report["books"][book] = BOOK_NAME.get(book) or providers_seen.get(pid) or book
             for t in teams:
                 if t not in rosters:
                     rosters.add(t)
@@ -371,21 +372,20 @@ def matcher(docs):
 def main():
     found, report = {}, {"books": {}}
     sources = []
+    # PrizePicks refuses back-to-back league requests, so each league's ESPN games are read in between
     for sport in ESPN_LEAGUE:
-        try:
-            k = espn(sport, found, report)
-            print(f"lines: ESPN sportsbook {sport} {k} props")
-            if k:
-                sources.append("ESPN (" + "/".join(sorted(report["books"].values())) + ")")
-        except Exception as e:
-            print(f"lines: ESPN sportsbook {sport} skipped ({str(e)[:120]})")
-    for sport in PP_LEAGUE:
         try:
             print(f"lines: PrizePicks {sport} {prizepicks(sport, found)} props")
             sources.append("PrizePicks")
         except Exception as e:
             print(f"lines: PrizePicks {sport} skipped ({str(e)[:140]})")
-        time.sleep(8)       # one league at a time, spaced out (a burst gets 429s)
+        try:
+            k = espn(sport, found, report)
+            print(f"lines: ESPN sportsbook {sport} {k} props")
+            if k:
+                sources.append("ESPN (" + "/".join(sorted(set(report["books"].values()))) + ")")
+        except Exception as e:
+            print(f"lines: ESPN sportsbook {sport} skipped ({str(e)[:120]})")
     for name, fn in (("Underdog", underdog), ("Sleeper", sleeper)):
         try:
             print(f"lines: {name} {fn(found)} props")
