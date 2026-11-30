@@ -83,7 +83,7 @@ jobs:
           ODDS_REGIONS: ${{ vars.ODDS_REGIONS }}
           ODDS_PROP_REGIONS: ${{ vars.ODDS_PROP_REGIONS }}
 
-      - name: Pick'em boards (PrizePicks, Underdog; free) so picks are only players the apps actually offer
+      - name: Free betting lines (ESPN's sportsbook, PrizePicks, Underdog, Sleeper) so picks are only players the apps actually offer
         continue-on-error: true
         run: python scripts/update_pickem_lines.py
 
@@ -122,6 +122,14 @@ jobs:
           git commit -m "Player data $(date -u +%Y-%m-%d)"
           git pull --rebase -X theirs origin main
           git push
+
+      # the refresh-lines workflow starts from these props files (they aren't committed) to re-read lines during the day
+      - name: Save props for the line refreshes
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: site/data/props
+          key: site-props-${{ github.run_id }}
 
       - uses: actions/configure-pages@v5
 

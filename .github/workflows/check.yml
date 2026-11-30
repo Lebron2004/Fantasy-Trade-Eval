@@ -37,3 +37,6 @@ jobs:
         run: |
           pip install --quiet pyarrow
           python scripts/update_college_games.py --check
+
+      - name: Betting lines read from ESPN, PrizePicks, Underdog and Sleeper (writes nothing)
+        run: python scripts/update_pickem_lines.py --check
