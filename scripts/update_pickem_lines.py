@@ -174,8 +174,12 @@ def espn(sport, found, report):
         base = f"{CORE}{ESPN_LEAGUE[sport]}/events/{eid}/competitions/{cid}/odds"
         try:
             provs = get(base + "?lang=en&region=us&limit=50").get("items", [])
-        except Exception:
+        except Exception as e:
             provs = []
+            if CHECK and not providers_seen:
+                print(f"  espn {sport}: odds list for {eid} failed ({str(e)[:80]})")
+        if CHECK and eid == events[0][0]:
+            print(f"  espn {sport}: odds list for {eid}: {json.dumps(provs)[:600]}")
         pids = []
         for p in provs:
             pr = p.get("provider") or {}
@@ -186,8 +190,12 @@ def espn(sport, found, report):
         for pid in pids or ["100", "58"]:
             try:
                 data = get(f"{base}/{pid}/propBets?lang=en&region=us&limit=1000")
-            except Exception:
+            except Exception as e:
+                if CHECK and eid == events[0][0]:
+                    print(f"  espn {sport}: propBets {pid} for {eid} failed ({str(e)[:80]})")
                 continue
+            if CHECK and eid == events[0][0]:
+                print(f"  espn {sport}: propBets {pid} for {eid}: {data.get('count')} rows, keys {list(data)[:8]}")
             items = data.get("items") or []
             if not items:
                 continue
@@ -241,8 +249,21 @@ PP_LEAGUE = {"nfl": 9, "nba": 7, "nhl": 8, "mlb": 2}
 
 def prizepicks(sport, found):
     q = f"projections?league_id={PP_LEAGUE[sport]}&per_page=1000&single_stat=true&game_mode=pickem"
-    data, _ = first_ok([f"https://partner-api.prizepicks.com/{q}", f"https://api.prizepicks.com/{q}"],
-                       {"Referer": "https://app.prizepicks.com/", "Origin": "https://app.prizepicks.com"})
+    hdr = {"Referer": "https://app.prizepicks.com/", "Origin": "https://app.prizepicks.com"}
+    errs = []
+    data = None
+    for attempt in range(3):          # its edge refuses bursts (403/429) for a few seconds at a time
+        for host in ("partner-api", "api"):
+            try:
+                data = get(f"https://{host}.prizepicks.com/{q}", hdr, tries=1)
+                break
+            except Exception as e:
+                errs.append(f"{host} {str(e)[11:40]}")
+        if data is not None:
+            break
+        time.sleep(8 * (attempt + 1))
+    if data is None:
+        raise RuntimeError("; ".join(errs[-4:]))
     names = {i["id"]: i.get("attributes", {}).get("name") for i in data.get("included", []) if i.get("type") in ("new_player", "player")}
     n = 0
     for p in data.get("data", []):
@@ -357,7 +378,7 @@ def main():
             sources.append("PrizePicks")
         except Exception as e:
             print(f"lines: PrizePicks {sport} skipped ({str(e)[:140]})")
-        time.sleep(2)       # one league at a time, spaced out (a burst gets 429s)
+        time.sleep(5)       # one league at a time, spaced out (a burst gets 429s)
     for name, fn in (("Underdog", underdog), ("Sleeper", sleeper)):
         try:
             print(f"lines: {name} {fn(found)} props")
