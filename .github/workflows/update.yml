@@ -83,6 +83,10 @@ jobs:
           ODDS_REGIONS: ${{ vars.ODDS_REGIONS }}
           ODDS_PROP_REGIONS: ${{ vars.ODDS_PROP_REGIONS }}
 
+      - name: Pick'em boards (PrizePicks, Underdog; free) so picks are only players the apps actually offer
+        continue-on-error: true
+        run: python scripts/update_pickem_lines.py
+
       # with today's sportsbook and PrizePicks lines in hand, pick again at the posted lines (model blended with the books)
       - name: Re-pick the best bets at the books' real lines
         continue-on-error: true
