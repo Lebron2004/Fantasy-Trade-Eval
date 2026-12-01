@@ -439,7 +439,7 @@ function teamPanel(sp, code, ng, data){
         el("button", {class:"linkish", text:c.name, onclick: () => openPick(c)}),
         el("span", {text:` ${appWords(pickText(c, sp))}`}), el("small", {text:` ${sp === "ufc" ? "" : teamName(sp, c.team, true) + ", "}${pct(c.p)}${notOnApp(c)}`}))),
       myApp && odds ? `Each leg is the trained model's chance at ${poss(bookName(myApp))} line where it has posted the prop, else at the line nearest the player's recent average.` : `Each leg is the trained model's chance at the line nearest the player's recent average.`,
-      () => checkParlay(best.legs, sp), myApp ? appParlay(appPropLegs(best.legs, sp), true) : parlayBooks(propLegs(best.legs, sp), true)),
+      () => checkParlay(best.legs, sp), myApp ? appParlay(appPropLegs(best.legs, sp), true, sp) : parlayBooks(propLegs(best.legs, sp), true, sp)),
     el("p", {class:"sub", text: SGP_NOTE}));
   // every prop the model likes in the game, one card a team
   const top = new Map();
@@ -524,10 +524,22 @@ async function copyText(text){
   catch(e){ window.prompt("Copy the bet:", text); }
 }
 const copyBtn = (text, label = "Copy") => el("button", {class:"btn tiny ghost", text:label, "aria-label":`Copy: ${text}`, onclick: e => { e.stopPropagation(); copyText(text); }});
-const openBtn = (o, label) => o && o.link ? el("a", {class:"btn tiny", href:o.link, target:"_blank", rel:"noopener", text:label || `Open ${bookName(o.b)}`}) : null;
+// "Open <app>": one tap copies the bet and opens the app, at the bet itself when the odds feed has its link, else at the
+// app's page for the sport (see assets/apps.js). On a phone the address opens the installed app; paste the bet into its search.
+function openIn(app, sp, copy, link){
+  const href = app && APPLINK.url(app, sp, link);
+  if (!href) return null;
+  return el("a", {class:"btn tiny open-app", href, target:"_blank", rel:"noopener", title: APPLINK.reach(app, sp, link) + (copy ? ", with the bet copied to paste in" : ""),
+    text:`Open ${bookName(app)}`, onclick: e => {
+      e.stopPropagation();
+      if (!copy) return;
+      try { navigator.clipboard.writeText(copy).then(() => toast(`Copied. Paste it into ${bookName(app)}'s search to find the bet.`), () => {}); } catch(err){}
+    }});
+}
+const openBtn = (o, sp, copy) => o ? openIn(o.b, sp, copy, o.link) : null;
 // one pick's apps: the best app first, then every other app that lists it. textAt(line) is the bet at that app's line,
 // copyAt(line) what the copy button copies, short(line) the line alone when an app's line differs from the best one's
-function booksLine(offers, textAt, copyAt, short){
+function booksLine(offers, textAt, copyAt, short, sp){
   if (!offers.length) return null;
   const mine = offers.find(o => o.b === myApp);   // your app goes first when it has the bet
   if (mine) offers = [mine, ...offers.filter(o => o !== mine)];
@@ -536,16 +548,20 @@ function booksLine(offers, textAt, copyAt, short){
     el("div", {class:"books-best"}, el("span", {class:"book-tag", text: mine ? "Your app" : "Best app"}),
       el("strong", {text:`${bookName(best.b)} ${amer(best.price)}`}),
       el("small", {text:` ${textAt(best.line)}${best.p != null ? `, ${pct(best.p)} to hit there` : ""}`}),
-      copyBtn(copyAt(best.line)), openBtn(best)),
+      copyBtn(copyAt(best.line)), openBtn(best, sp, copyAt(best.line))),
     offers.length > 1 ? el("small", {class:"books-rest", text:"Also: " + offers.slice(1, 6).map(o => `${bookName(o.b)} ${diff(o)}${amer(o.price)}`).join(", ")
       + (offers.length > 6 ? `, and ${offers.length - 6} more` : "")}) : null);
 }
 function propBooks(c, sp){
   const books = booksLine(propOffers(sp, c), line => pickText({...c, line}, sp), line => `${c.name} ${pickText({...c, line}, sp)}`,
-    line => `${c.side === "under" ? "U" : "O"} ${line}`);
+    line => `${c.side === "under" ? "U" : "O"} ${line}`, sp);
   const pe = pickemLine(c, sp);
-  const out = books && pe ? el("div", {}, books, pe) : books || pe;
-  if (out && myApp && !appProp(sp, c)) out.prepend(el("small", {class:"books-rest", text:`Not posted on ${bookName(myApp)} in today's prices.`}));
+  let out = books && pe ? el("div", {}, books, pe) : books || pe;
+  // no app has priced it, but you've picked yours: still one tap to it, with the pick copied
+  if (!out && myApp) out = el("div", {class:"books"}, el("div", {class:"books-best"}, el("span", {class:"book-tag", text:"Your app"}),
+    el("small", {text:`${c.name} ${appWords(pickText(c, sp))}, not in today's prices, so check the line there.`}),
+    openIn(myApp, sp, `${c.name} ${appWords(pickText(c, sp))}`)));
+  else if (out && myApp && !appProp(sp, c)) out.prepend(el("small", {class:"books-rest", text:`Not posted on ${bookName(myApp)} in today's prices.`}));
   return out;
 }
 // PrizePicks, Underdog and Pick6 lines for a pick, with the chance of the pick's side at each app's own line
@@ -562,7 +578,7 @@ function pickemLine(c, sp){
   const top = rows[0], txt = r => `${bookName(r[0])} ${bet(r)}${r[2] != null ? ` (${pct(r[2])})` : ""}`;
   return el("div", {class:"books"},
     el("div", {class:"books-best"}, el("span", {class:"book-tag", text: top[0] === myApp ? "Your app" : "Pick'em"}), el("strong", {text:txt(top)}),
-      copyBtn(`${c.name} ${bet(top)}`)),
+      copyBtn(`${c.name} ${bet(top)}`), openIn(top[0], sp, `${c.name} ${bet(top)}`)),
     rows.length > 1 ? el("small", {class:"books-rest", text:"Also: " + rows.slice(1).map(r => `${bookName(r[0])} ${r[1]}${r[2] != null ? ` (${pct(r[2])})` : ""}`).join(", ")}) : null);
 }
 // how the pick's chance was set when the books post this prop: their no-vig chance blended with the model's
@@ -575,11 +591,11 @@ function marketNote(c){
 }
 function gameBooks(d, sp, b){
   return booksLine(gameOffers(d, sp, b), line => betText(d, {...b, line}), line => `${betText(d, {...b, line})} (${matchup(d, b.g)})`,
-    line => b.market === "total" ? `${b.side === "under" ? "U" : "O"} ${line}` : signed(line));
+    line => b.market === "total" ? `${b.side === "under" ? "U" : "O"} ${line}` : signed(line), sp);
 }
 // a parlay: the app with the best payout among those that list every leg (else the one that lists the most),
 // legs: [{offers, text}] where text(line) is the leg as you'd type it
-function parlayBooks(legs, sameGame){
+function parlayBooks(legs, sameGame, sp){
   if (!odds || !legs.length) return null;
   const books = new Set(legs.flatMap(l => l.offers.map(o => o.b)));
   if (!books.size) return null;
@@ -597,7 +613,7 @@ function parlayBooks(legs, sameGame){
     : [el("span", {class:"book-tag", text:"Most legs"}), el("strong", {text:bookName(top.b)}),
        el("small", {text:` lists ${top.n} of ${legs.length} legs. No app has all of them today, so the others may need another app.`})];
   return el("div", {class:"books"},
-    el("div", {class:"books-best"}, ...head, copyBtn(copy, "Copy parlay")),
+    el("div", {class:"books-best"}, ...head, copyBtn(copy, "Copy parlay"), openIn(top.b, sp, copy, top.n === 1 ? (top.picks.find(Boolean) || {}).link : null)),
     all.length > 1 ? el("small", {class:"books-rest", text:"Also with every leg: " + all.slice(1, 6).map(r => `${bookName(r.b)} ${decToAmer(r.dec)}`).join(", ")}) : null);
 }
 const propLegs = (legs, sp) => legs.map(c => ({offers: propOffers(sp, c), text: line => `${c.name} ${pickText(line != null ? {...c, line} : c, sp)}`}));
@@ -654,7 +670,7 @@ const appFirst = c => c.p + (c.app ? 1 : 0);
 const appWords = (text, app = myApp) => DFS_WORDS[app] ? text.replace(/^(Over|Under)\b/, w => DFS_WORDS[app][w === "Over" ? 0 : 1]) : text;
 const notOnApp = c => myApp && odds && !c.app ? `, not on ${bookName(myApp)} today` : "";
 // a parlay at your app. legs: [{o, text}] where o is the leg's offer at the app (null if it hasn't posted it)
-function appParlay(legs, sameGame){
+function appParlay(legs, sameGame, sp){
   if (!myApp) return null;
   const name = bookName(myApp), on = legs.filter(l => l.o), pe = DFS.has(myApp);
   const copy = legs.map(l => appWords(l.text)).join("\n");
@@ -674,8 +690,8 @@ function appParlay(legs, sameGame){
   } else head = [el("strong", {text:name}),
     el("small", {text:` has posted ${on.length} of ${legs.length} legs in today's prices. The others are at the model's line, so check that ${name} offers them (its line may differ).`})];
   return el("div", {class:"books"},
-    el("div", {class:"books-best"}, el("span", {class:"book-tag", text:"Your app"}), ...head, copyBtn(copy, `Copy for ${name}`)),
-    legs.some(l => l.o && l.o.link) && on.length === 1 ? openBtn(on[0].o) : null);
+    el("div", {class:"books-best"}, el("span", {class:"book-tag", text:"Your app"}), ...head, copyBtn(copy, `Copy for ${name}`),
+      openIn(myApp, sp, copy, legs.length === 1 && on.length === 1 ? on[0].o.link : null)));
 }
 const appPropLegs = (legs, sp) => legs.map(c => ({o: c.app || null, text: `${c.name} ${pickText(c, sp)}`}));
 const appGameLegs = (d, sp, legs) => legs.map(b => ({o: b.app || null, text: `${betText(d, b)} (${matchup(d, b.g)})`}));
@@ -879,6 +895,7 @@ function goalPanel(opts, redraw){
     el("div", {class:"parlay-foot"},
       el("small", {text:`Fair odds ${toAmerican(res.p)}. The model values the ticket at about ${money0(worth)}${worth < goal.stake ? "; the app's cut is the rest" : ""}.${loose ? ` Some legs share a ${opts.unit}, which one leg per ${opts.unit} couldn't reach, so they lean on each other.` : ""}`}),
       el("span", {class:"goal-btns"}, copyBtn(legs.map(it => appWords(opts.text(it))).join("\n"), appName ? `Copy for ${appName}` : "Copy"),
+        myApp ? openIn(myApp, opts.sport, legs.map(it => appWords(opts.text(it))).join("\n")) : null,
         opts.check ? el("button", {class:"btn tiny", text:"Check in slip", onclick: () => opts.check(legs)}) : null)));
   box.append(el("div", {class:"parlays"}, card));
   const notes = [];
@@ -1022,7 +1039,7 @@ function bestPanel(b, sp){
         el("ul", {}, ...legs.map(c => el("li", {},
           el("button", {class:"linkish", text:c.name, onclick: () => openPick(c)}),
           el("span", {text:` ${appWords(pickText(c, sp))}`}), el("small", {text:` ${vsAt(c.home)} ${c.opp}, ${pct(c.p)}${notOnApp(c)}`})))),
-        (myApp ? appParlay(appPropLegs(legs, sp), false) : parlayBooks(propLegs(legs, sp), false)) || "",
+        (myApp ? appParlay(appPropLegs(legs, sp), false, sp) : parlayBooks(propLegs(legs, sp), false, sp)) || "",
         el("div", {class:"parlay-foot"}, el("small", {text:`Fair odds ${toAmerican(pl.p)}. ${sharesGame(legs, gameOf) ? `Some legs share a ${unit}, so they lean on each other a little.` : `One leg per ${unit}, so the legs don't lean on each other.`}`}),
           el("button", {class:"btn tiny", text:"Check in slip", onclick: () => checkParlay(legs, sp)})));
       grid.append(card);
@@ -1031,7 +1048,7 @@ function bestPanel(b, sp){
   } else box.append(el("p", {class:"sub", text: maxLegs < 2 ? `Not enough picks on ${on.length > 1 ? "these days" : "this slate"} for a parlay.` : "No parlays for this slate."}));
   // bet to a goal: your stake and the payout you want, built from the same picks at real prices where posted
   box.append(goalPanel({
-    items: pool.map(c => propPriced(sp, c)).filter(Boolean),
+    sport: sp, items: pool.map(c => propPriced(sp, c)).filter(Boolean),
     groupOf: it => gameOf(it.c), looseGroup: sp === "ufc" ? null : it => it.c.pid, unit,
     text: it => `${it.c.name} ${pickText({...it.c, line: it.line}, sp)}`,
     row: it => el("li", {}, el("button", {class:"linkish", text:it.c.name, onclick: () => openPick({...it.c, line: it.line})}),
@@ -1266,14 +1283,14 @@ function renderGames(d, sp){
       el("div", {class:"parlay-top"}, el("strong", {text:"Best parlay"}), chancePill(p, k)),
       el("ul", {}, ...legs.map(b => el("li", {}, el("button", {class:"linkish", text:betText(d, b), onclick: () => openGame(d, sp, b.g)}),
         el("small", {text:` ${matchup(d, b.g)}, ${pct(b.p)}${myApp && !DFS.has(myApp) ? notOnApp(b) : ""}`})))),
-      (myApp && !DFS.has(myApp) ? appParlay(appGameLegs(d, sp, legs), false) : parlayBooks(gameLegs(d, sp, legs), false)) || "",
+      (myApp && !DFS.has(myApp) ? appParlay(appGameLegs(d, sp, legs), false, sp) : parlayBooks(gameLegs(d, sp, legs), false, sp)) || "",
       el("div", {class:"parlay-foot"}, el("small", {text:`Fair odds ${toAmerican(p)}. ${sharesGame(legs, b => b.g.id) ? "Some games carry two legs." : "One leg per game."}`}),
         el("button", {class:"btn tiny", text:"Check in slip", onclick: () => addBets(d, sp, legs, true)})))));
   }
   // bet to a goal from the bets the model favors; with today's prices in, only bets an app has posted (yours, if picked)
   const priced = good.filter(b => !odds || !odds.games || !odds.games[sp] || (myApp && !DFS.has(myApp) ? b.app : gameOffers(d, sp, b).length || b.odds != null));
   box.append(goalPanel({
-    items: priced.map(b => gamePriced(d, sp, b)), groupOf: it => it.c.g.id, looseGroup: null, unit: "game",
+    sport: sp, items: priced.map(b => gamePriced(d, sp, b)), groupOf: it => it.c.g.id, looseGroup: null, unit: "game",
     text: it => `${betText(d, it.line !== undefined && it.line !== null ? {...it.c, line: it.line} : it.c)} (${matchup(d, it.c.g)})`,
     row: it => el("li", {}, el("button", {class:"linkish", text:betText(d, it.line != null ? {...it.c, line: it.line} : it.c), onclick: () => openGame(d, sp, it.c.g)}),
       el("small", {text:` ${matchup(d, it.c.g)}, ${pct(it.p)}, ${it.src === "est" ? "~" + amer(-110) : decToAmer(it.dec) + (it.src === "book" && it.b ? " at " + bookName(it.b) : "")}`})),
@@ -1355,7 +1372,7 @@ function gamePanel(d, sp, g){
     box.append(el("div", {class:"bar-row pick-head"}, el("h3", {text:`Best ${k}-leg same-game parlay`}), legPicker(sides.length, redraw)),
       parlayLegs > sides.length ? el("p", {class:"sub", text:`College bets here are game lines only (winner, spread and total), so ${sides.length} legs is the most for one game.`}) : "",
       sgpCard(k, p, legs.map(b => el("li", {}, el("strong", {text:betText(d, b)}), el("small", {text:` ${MARKET_LABEL[b.market]}${b.market !== "ml" && !b.book ? " (model line)" : ""}, ${pct(b.p)}`}))),
-        "Game lines only, no player props.", () => addBets(d, sp, legs, true), parlayBooks(gameLegs(d, sp, legs), true)),
+        "Game lines only, no player props.", () => addBets(d, sp, legs, true), parlayBooks(gameLegs(d, sp, legs), true, sp)),
       el("p", {class:"sub", text: SGP_NOTE + (legs.some(b => b.market === "ml") && legs.some(b => b.market === "spread") ? " Winning and covering go together, so many books won't combine a moneyline and spread on the same team, or price it lower." : "")}),
       el("h3", {text:"Every line in this game"}));
   }
@@ -1947,7 +1964,8 @@ function renderTracker(){
     el("div", {class:"bar-row"}, alertsBtn,
       el("button", {class:"btn", text:"Refresh", onclick: () => { LIVE.clearCache(); pollSoon(0); }}),
       anyDone ? el("button", {class:"btn", text:"Clear finished", onclick: () => { tracked = tracked.filter(b => !(b.result || (b.live && b.live.state === "final"))); saveTracked(); renderTracker(); }}) : null)),
-    el("p", {class:"sub", text:"Live chances update every 30 seconds while a game is on. They start from the pre-game projection and lean more on tonight's pace as the game goes on. Each bet also shows what it's worth right now (its live chance times the payout): a cash-out offer above that is worth taking, one below it usually isn't."}));
+    el("p", {class:"sub", text:"Live chances update every 30 seconds while a game is on. They start from the pre-game projection and lean more on tonight's pace as the game goes on. Each bet also shows what it's worth right now (its live chance times the payout): a cash-out offer above that is worth taking, one below it usually isn't."}),
+    el("p", {class:"sub"}, "Bets with a stake are saved to ", el("a", {href:"analytics.html#sp=mine", text:"My bets"}), " when they settle, where your record, profit and every app's history add up."));
   const ul = el("ul", {class:"trk-list"});
   tracked.forEach(b => ul.append(liveRow(b)));
   host.append(ul);
@@ -2040,6 +2058,7 @@ async function poll(){
   if (document.hidden){ liveTimer = setTimeout(poll, 60000); return; }
   await Promise.all(tracked.filter(b => b.type === "parlay" ? !b.result : !(b.result && b.live && b.live.state === "final")).map(b => b.type === "parlay" ? updateParlay(b) : updateBet(b)));
   tracked.forEach(b => { const a = cashAdvice(b), v = a && a.verdict; if (v === "cash" && b.cashWas !== "cash") alertCash(b); b.cashWas = v; });
+  logSettled();
   saveTracked(); renderTracker();
   await refreshPlayerLive();
   const live = tracked.some(b => b.live && b.live.state === "live") || (liveHost && liveHost.querySelector(".is-live"));
@@ -2048,6 +2067,16 @@ async function poll(){
   liveTimer = setTimeout(poll, live ? 30000 : soon ? 120000 : 600000);
 }
 function pollSoon(ms){ clearTimeout(liveTimer); liveTimer = setTimeout(poll, ms); }
+// a tracked bet with a stake goes into My bets (on the Analytics page) once it settles, with which legs hit
+function logSettled(){
+  if (typeof BETLOG === "undefined") return;
+  const done = tracked.filter(b => b.result && !b.logged && b.stake != null && (b.type === "parlay" || (b.live && b.live.state === "final")));
+  if (!done.length) return;
+  const rows = done.map(b => BETLOG.fromTracked(b, myApp)).filter(Boolean);
+  const res = BETLOG.add(rows);
+  done.forEach(b => { b.logged = true; });
+  if (res.added) toast(`Saved ${res.added === 1 ? "your settled bet" : res.added + " settled bets"} to My bets on the Analytics page.`);
+}
 document.addEventListener("visibilitychange", () => { if (!document.hidden) pollSoon(0); });
 
 /* ---------- Bet slips: upload or paste, model every leg, track the parlay ---------- */
@@ -2279,12 +2308,13 @@ function renderSlip(){
   host.append(sum);
   // which app pays the most for these legs (player props the morning's odds cover; game legs aren't matched here)
   const propLegsIn = slip.legs.filter(l => !l.kind && !l.unsupported && l.key && l.line != null);
+  const slipSports = [...new Set(slip.legs.map(l => l.sport).filter(Boolean))], slipSport = slipSports.length === 1 ? slipSports[0] : null;
   const slipBooks = propLegsIn.length === slip.legs.length && myApp ? appParlay(propLegsIn.map(l => {
       const o = appProp(l.sport, l);
       return {o: o && o.line === l.line ? o : null, text: `${l.name} ${pickText(l, l.sport)}`};
-    }), sameGame)
+    }), sameGame, slipSport)
     : propLegsIn.length === slip.legs.length ? parlayBooks(propLegsIn.map(l => ({offers: propOffers(l.sport, l),
-    text: line => `${l.name} ${pickText(line != null ? {...l, line} : l, l.sport)}`})), sameGame) : null;
+    text: line => `${l.name} ${pickText(line != null ? {...l, line} : l, l.sport)}`})), sameGame, slipSport) : null;
   if (slipBooks) host.append(slipBooks);
   if (slip.app && slip.app !== myApp)
     host.append(el("div", {class:"books"}, el("div", {class:"books-best"},
@@ -2347,8 +2377,8 @@ function trackSlip(){
        mu: l.mu, sd: l.sd, count: l.count, disp: l.disp, pre: l.p, outsMu: l.outsMu, start: l.start, opp: l.opp, hist: []});
   if (!legs.length) return;
   const bet = legs.length === 1 && !legs[0].unsupported && legs[0].kind !== "team"
-    ? {...legs[0], id: Date.now().toString(36), sport: legs[0].sport, odds: slip.odds, stake: slip.stake, added: new Date().toISOString()}
-    : {id: Date.now().toString(36), type: "parlay", legs, odds: slip.odds, stake: slip.stake, bonus: !!slip.bonus, pre: parlayChance(legs.map(l => ({...l, p: l.pre}))),
+    ? {...legs[0], id: Date.now().toString(36), sport: legs[0].sport, odds: slip.odds, stake: slip.stake, bonus: !!slip.bonus, app: slip.app || myApp || null, added: new Date().toISOString()}
+    : {id: Date.now().toString(36), type: "parlay", legs, odds: slip.odds, stake: slip.stake, bonus: !!slip.bonus, app: slip.app || myApp || null, pre: parlayChance(legs.map(l => ({...l, p: l.pre}))),
        start: legs.map(l => l.start).filter(Boolean).sort()[0] || null, added: new Date().toISOString(), hist: []};
   tracked.unshift(bet); saveTracked(); renderTracker(); pollSoon(0);
   toast(bet.type !== "parlay" ? `Tracking ${bet.name}.` : legs.length === 1 ? `Tracking ${legText(legs[0])}.` : `Tracking your ${legs.length}-leg parlay.`);

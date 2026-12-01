@@ -633,3 +633,33 @@ input.num.rec{width:3.4rem;padding:3px 6px;margin:0 2px}
 .goal-btns{display:inline-flex;gap:6px;flex:none}
 .check-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:.92rem;margin:6px 0}
 .check-row small{color:var(--muted)}
+
+/* My bets (analytics.html): your own bet history, imported from your apps */
+.mb-list{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.mb-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:12px;align-items:start;border:1px solid var(--line);border-left:5px solid var(--line);border-radius:14px;padding:10px 10px 10px 12px}
+.mb-row.res-won{border-left-color:var(--ch-5)} .mb-row.res-lost{border-left-color:var(--ch-1)} .mb-row.res-cashout{border-left-color:var(--ch-3)} .mb-row.res-open{border-left-color:var(--brand)}
+.mb-main{min-width:0}
+.mb-main small{display:block;color:var(--muted);font-size:.85rem}
+.mb-top{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+.mb-top strong{overflow-wrap:anywhere}
+.mb-top .tag{font-family:var(--display);font-weight:700;font-size:.8rem;padding:1px 7px;border-radius:6px;background:var(--paper);color:var(--muted)}
+.mb-res{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+.mb-res b{font-family:var(--display);font-size:1.25rem;white-space:nowrap}
+.mb-res select,.mb-row select,.mb-app select{border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:8px;padding:3px 6px;font-size:.85rem}
+.mb-review .mb-row{grid-template-columns:minmax(0,1fr) auto}
+.mb-review .mb-row .cash-in{grid-column:1 / -1}
+.mb-review .mb-row .x{grid-column:2;grid-row:1}
+.mb-how{margin-top:12px}
+.mb-how .drop input{position:absolute;width:1px;height:1px;opacity:0}
+.mb-how .drop{position:relative}
+.mb-app{flex-direction:row;align-items:center;gap:8px}
+.mb-form{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;align-items:start}
+.mb-form .mb-wide{grid-column:1 / -1}
+.mb-help{margin-top:10px;color:var(--muted);font-size:.9rem}
+.mb-help summary{cursor:pointer;font-weight:600;color:var(--ink)}
+.mb-review{margin-top:14px}
+select.inline{padding:5px 8px;font-size:.9rem}
+.open-app{text-decoration:none;white-space:nowrap}
+@media (max-width:560px){.mb-row{grid-template-columns:1fr auto}.mb-res{grid-column:1;grid-row:2;flex-direction:row;align-items:center;justify-content:space-between}.mb-row .x{grid-column:2;grid-row:1}}
+#mb-import-body .seg,#app .seg{max-width:100%;overflow-x:auto}
+#mb-import-body .seg button,#app .seg button{white-space:nowrap;flex:none}
