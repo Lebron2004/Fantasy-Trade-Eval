@@ -623,6 +623,8 @@ SF|Dons|San Francisco|`;
       else if (pl && !teams.length) kind = "player";
       return {line, teams, pl, kind, header: !kind && teams.length >= 2 && VS.test(" " + line + " ")};
     });
+    // FanDuel-style player legs: the name on one line, "Over 25.5 Points" under it (not a game total)
+    rows.forEach((r, i) => { if (r.kind === "total" && i > 0 && rows[i - 1].kind === "player" && !findLine(rows[i - 1].line)) r.kind = null; });
     // FanDuel-style: the team on one line, the market and odds on the next
     const TIME = /\b\d{1,2}:\d{2}\b|\b(mon|tue|wed|thu|fri|sat|sun|today|tomorrow)\b/i;
     rows.forEach((r, i) => {
