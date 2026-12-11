@@ -108,6 +108,10 @@ function parlaysFor(sp){
 function profitChart(list){
   const days = {};
   list.filter(x => x.res === "W" || x.res === "L").forEach(x => { days[x.date] = (days[x.date] || 0) + (x.res === "W" ? 100 / 110 : -1); });
+  return lineChart(days, v => `${signed(v)}u`, v => signed(v, 0), (n, run) => `Running profit, ${signed(run)} units after ${n} days`);
+}
+// days: {date: change that day} -> running total line. fmt formats a tooltip value, axis an axis label.
+function lineChart(days, fmt, axis, aria){
   const ds = Object.keys(days).sort();
   if (ds.length < 2) return null;
   let run = 0; const pts = ds.map(d => (run += days[d], [d, run]));
@@ -116,10 +120,10 @@ function profitChart(list){
   const span = hi - lo || 1;
   const x = i => pad.l + i * (W - pad.l - pad.r) / (pts.length - 1), y = v => pad.t + (hi - v) * (H - pad.t - pad.b) / span;
   const NS = "http://www.w3.org/2000/svg", s = (tag, a) => { const e = document.createElementNS(NS, tag); for (const k in a) e.setAttribute(k, a[k]); return e; };
-  const svg = s("svg", {viewBox:`0 0 ${W} ${H}`, class:"an-line", role:"img", "aria-label":`Running profit, ${signed(run)} units after ${ds.length} days`});
+  const svg = s("svg", {viewBox:`0 0 ${W} ${H}`, class:"an-line", role:"img", "aria-label":aria(ds.length, run)});
   [hi, 0, lo].filter((v, i, a) => a.indexOf(v) === i).forEach(v => {
     svg.append(s("line", {x1:pad.l, x2:W - pad.r, y1:y(v), y2:y(v), class: v === 0 ? "zero" : "grid"}));
-    const t = s("text", {x:pad.l - 6, y:y(v) + 4, "text-anchor":"end"}); t.textContent = signed(v, 0); svg.append(t);
+    const t = s("text", {x:pad.l - 6, y:y(v) + 4, "text-anchor":"end"}); t.textContent = axis(v); svg.append(t);
   });
   [0, pts.length - 1].forEach(i => { const t = s("text", {x:x(i), y:H - 6, "text-anchor": i ? "end" : "start"}); t.textContent = fmtDate(pts[i][0]); svg.append(t); });
   svg.append(s("path", {d: pts.map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(p[1]).toFixed(1)}`).join(""), class:"ln"}));
@@ -130,7 +134,7 @@ function profitChart(list){
     const r = svg.getBoundingClientRect(), px = (e.clientX - r.left) * W / r.width;
     const i = Math.max(0, Math.min(pts.length - 1, Math.round((px - pad.l) / ((W - pad.l - pad.r) / (pts.length - 1)))));
     dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(pts[i][1])); dot.setAttribute("visibility", "visible");
-    tip.hidden = false; tip.textContent = `${fmtDate(pts[i][0])}: ${signed(pts[i][1])}u total (${signed(days[pts[i][0]])}u that day)`;
+    tip.hidden = false; tip.textContent = `${fmtDate(pts[i][0])}: ${fmt(pts[i][1])} total (${fmt(days[pts[i][0]])} that day)`;
     tip.style.left = `${x(i) / W * 100}%`;
   });
   hit.addEventListener("pointerleave", () => { dot.setAttribute("visibility", "hidden"); tip.hidden = true; });
@@ -271,6 +275,7 @@ function gamesPanel(sp){
 /* ---------- all sports ---------- */
 function overview(){
   const app = $("app");
+  const mine = myBetsTeaser(); if (mine) app.append(mine);
   app.append(trackRecord("all"));
   const rows = SPORTS.slice(1).map(([sp]) => {
     const s = summarize(picksFor(sp).filter(x => inWindow(x.date)));
@@ -387,10 +392,368 @@ async function sportView(sp){
   if (FANTASY.includes(sp)){ const box = await marketCard(sp); if (sport === sp) app.append(box); }
 }
 
+/* ---------- My bets: your own bet history, from your apps' history files, screenshots, the Props tracker, or by hand ---------- */
+// Sportsbooks have no public way for another site to log in to your account, so nothing here signs in anywhere:
+// you bring the history in, it stays in this browser (assets/bets.js), and it's graded against the site's picks where they overlap.
+const MB_WINDOWS = [["7","Last 7 days"],["30","Last 30 days"],["90","Last 90 days"],["all","All time"]];
+const RES_LABEL = {won:"Won", lost:"Lost", push:"Push", void:"Void", cashout:"Cashed out", open:"Open"};
+let mb = {win: store.get("tradescale:mybets-window") || "all", app: "", res: "", show: 25, how: "shots", pending: [], busy: "", msg: "", fileApp: "", wipe: false};
+const money2 = v => v == null || isNaN(v) ? "–" : (v < 0 ? "−$" : "$") + Math.abs(v).toFixed(2);
+const moneyS = v => v == null || isNaN(v) ? "–" : (v > 0 ? "+$" : v < 0 ? "−$" : "$") + Math.abs(v).toFixed(2);
+const amerS = a => a == null ? "–" : a > 0 ? "+" + a : "−" + Math.abs(a);
+const appLabel = k => k ? APPLINK.name(k) : "No app";
+const mbInWindow = b => {
+  if (mb.win === "all") return true;
+  const cut = new Date(); cut.setDate(cut.getDate() - Number(mb.win));
+  return b.date >= cut.toISOString().slice(0, 10);
+};
+const APP_KEYS = ["fanduel","draftkings","betmgm","williamhill_us","espnbet","fanatics","betrivers","hardrockbet","bovada","betonlineag","fliff","prizepicks","underdog","pick6","sleeper","betr_us_dfs"];
+function appSelect(value, onChange, blank = "Which app?"){
+  const keys = [...APP_KEYS, ...(value && !APP_KEYS.includes(value) ? [value] : [])];
+  const sel = el("select", {"aria-label":"Betting app"}, el("option", {value:"", text:blank}),
+    ...keys.map(k => el("option", {value:k, text:appLabel(k), selected: k === value ? "" : false})));
+  sel.onchange = () => onChange(sel.value || null);
+  return sel;
+}
+
+// leg results: what the bet says, else what the site's graded picks say about the same player, prop and day
+let pickIdx = null;
+function sitePicks(){
+  if (pickIdx) return pickIdx;
+  pickIdx = new Map();
+  (A.picks || []).map(P).filter(x => x.kind !== "ml" && x.kind !== "spread" && x.kind !== "total" && x.actual != null).forEach(x => {
+    const k = `${x.sport}|${BETLOG_norm(x.name)}|${x.key}`;
+    (pickIdx.get(k) || pickIdx.set(k, []).get(k)).push(x);
+  });
+  return pickIdx;
+}
+const BETLOG_norm = s => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z ]/g, "").replace(/\s+/g, " ").trim();
+const dayDiff = (a, b) => Math.abs(Date.parse(a + "T12:00:00") - Date.parse(b + "T12:00:00")) / 864e5;
+// the site's pick on this leg's player and prop within a day of the bet, or null
+function siteMatch(leg, date){
+  if (!leg.name || !leg.key || !leg.sport) return null;
+  const xs = sitePicks().get(`${leg.sport}|${BETLOG_norm(leg.name)}|${leg.key}`);
+  return xs ? xs.find(x => dayDiff(x.date, date) <= 1) || null : null;
+}
+function legResult(leg, b){
+  if (leg.res) return leg.res;
+  if (b.result === "won") return "W";
+  if (b.result === "lost" && b.n === 1) return "L";
+  const x = siteMatch(leg, b.date);
+  if (x && leg.line != null){
+    if (x.actual === leg.line) return "P";
+    return (leg.side === "under" ? x.actual < leg.line : x.actual > leg.line) ? "W" : "L";
+  }
+  return null;
+}
+// a bet "follows the site" when every leg the reader could place is a side the site picked that day
+function followsSite(b){
+  const placed = b.legs.filter(l => l.name && l.key);
+  return placed.length > 0 && placed.length === b.legs.length && placed.every(l => { const x = siteMatch(l, b.date); return x && x.side === (l.side || "over"); });
+}
+
+// screenshot reading: the slip reader's player index (pro leagues) and college teams, loaded the first time
+let mbIdx = null;
+async function betIndex(){
+  if (mbIdx) return mbIdx;
+  const pro = ["nfl","nba","nhl","mlb","ufc","soc","cri"], all = [], active = {};
+  await Promise.all([
+    ...pro.map(async sp => { try { const d = await getJSON(`data/props/${sp}/index.json`); d.players.forEach(r => all.push({sport: sp, pid: r[0], name: r[1], team: r[2], grp: sp === "nba" ? null : r[3]})); } catch(e){} }),
+    ...["cfb","cbb"].map(async sp => { try { const d = await getJSON(`data/props/${sp}/games.json`); SLIP.setTeams(sp, d.teams); active[sp] = new Set((d.games || []).flatMap(g => [g.home, g.away])); } catch(e){} })]);
+  const rank = sp => pro.indexOf(sp);
+  all.sort((a, b) => rank(a.sport) - rank(b.sport));
+  mbIdx = SLIP.buildIndex(all);
+  mbIdx.opts = {active: tm => active[tm.sport] ? active[tm.sport].has(tm.abbr) : undefined};
+  return mbIdx;
+}
+const OCR_SRC = window.TS_OCR_SRC || "https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js";
+const loadScript = src => new Promise((res, rej) => { const sc = document.createElement("script"); sc.src = src; sc.onload = res; sc.onerror = () => rej(new Error("load")); document.head.append(sc); });
+async function prepImage(file){
+  const img = await createImageBitmap(file);
+  const scale = img.width < 1100 ? 2 : 1;
+  const c = document.createElement("canvas"); c.width = img.width * scale; c.height = img.height * scale;
+  const g = c.getContext("2d"); g.imageSmoothingQuality = "high"; g.drawImage(img, 0, 0, c.width, c.height);
+  const d = g.getImageData(0, 0, c.width, c.height), px = d.data;
+  let sum = 0; for (let i = 0; i < px.length; i += 4) sum += 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+  const dark = sum / (px.length / 4) < 128;
+  for (let i = 0; i < px.length; i += 4){
+    let y = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+    if (dark) y = 255 - y;
+    y = y < 150 ? Math.max(0, y - 40) : Math.min(255, y + 40);
+    px[i] = px[i + 1] = px[i + 2] = y;
+  }
+  g.putImageData(d, 0, 0);
+  return c;
+}
+async function readShots(files){
+  files = [...files].filter(f => /^image\//.test(f.type));
+  if (!files.length) return;
+  try {
+    mb.busy = "Loading the text reader (first time only)..."; mb.msg = ""; drawImport();
+    if (!window.Tesseract) await loadScript(OCR_SRC);
+    const idx = await betIndex();
+    const worker = await Tesseract.createWorker("eng", 1, window.TS_OCR_OPTS || {});
+    let n = 0;
+    for (const f of files){
+      mb.busy = `Reading screenshot ${++n} of ${files.length}...`; drawImport();
+      try {
+        const {data} = await worker.recognize(await prepImage(f));
+        const b = BETLOG.parseSettled(data.text, idx, {app: mb.fileApp || null});
+        if (b.legs.length || b.stake != null) mb.pending.push(b);
+        else mb.msg = `Couldn't find a bet in ${f.name}. Try a tighter screenshot of one settled bet.`;
+      } catch(e){ mb.msg = `Couldn't read ${f.name}.`; }
+    }
+    await worker.terminate();
+  } catch(e){ mb.msg = "Couldn't load the text reader. Check your connection, or paste the bet's text instead."; }
+  mb.busy = ""; drawImport();
+}
+async function readFile(file){
+  if (!file) return;
+  if (/^image\//.test(file.type)) return readShots([file]);
+  mb.busy = "Reading the file..."; mb.msg = ""; drawImport();
+  try {
+    const text = await file.text();
+    const r = BETLOG.parseCSV(text, {app: mb.fileApp || null});
+    if (!r.bets.length) mb.msg = "Couldn't find bets in that file. It needs a header row naming its columns (like Date, Description, Odds, Stake, Payout, Status). Excel files: save as CSV first.";
+    else {
+      mb.pending.push(...r.bets);
+      mb.msg = `Found ${r.bets.length} bet${r.bets.length === 1 ? "" : "s"}${r.skipped ? ` (skipped ${r.skipped} row${r.skipped === 1 ? "" : "s"} with no stake or description)` : ""}${r.mode === "statement" ? ". This is an account statement (money in and out), so bets are matched by bet ID: a wager with no payout after 3 days counts as lost" : ""}. Check them below, then save.`;
+    }
+  } catch(e){ mb.msg = "Couldn't read that file."; }
+  mb.busy = ""; drawImport();
+}
+async function readPaste(text){
+  if (!text.trim()) return;
+  const r = BETLOG.parseCSV(text, {app: mb.fileApp || null});
+  if (r.bets.length && Object.keys(r.cols).filter(k => k !== "desc" && r.cols[k] != null).length >= 2){ mb.pending.push(...r.bets); mb.msg = `Found ${r.bets.length} bets. Check them below, then save.`; drawImport(); return; }
+  mb.busy = "Reading the bet..."; drawImport();
+  const idx = await betIndex();
+  const b = BETLOG.parseSettled(text, idx, {app: mb.fileApp || null, src: "paste"});
+  mb.busy = "";
+  if (b.legs.length || b.stake != null){ mb.pending.push(b); mb.msg = ""; }
+  else mb.msg = "Couldn't find a bet in that text.";
+  drawImport();
+}
+
+/* the import panel: four ways in, then a review list you can fix before saving */
+function importPanel(){
+  const box = el("section", {class:"panel", id:"mb-import"});
+  box.append(el("h2", {text:"Add your bets"}),
+    el("p", {class:"sub", text:"FanDuel, DraftKings and the other apps don't let outside sites sign in to your account or read your bets, so nothing here asks for a password. Bring your history in one of these ways instead. It stays in this browser."}));
+  const host = el("div", {id:"mb-import-body"});
+  box.append(host);
+  setTimeout(drawImport, 0);
+  return box;
+}
+function drawImport(){
+  const host = $("mb-import-body"); if (!host) return;
+  host.innerHTML = "";
+  const tabs = [["shots","Screenshots"],["file","History file"],["paste","Paste text"],["hand","Type it in"]];
+  host.append(el("div", {class:"bar-row", style:"justify-content:space-between;flex-wrap:wrap;gap:8px"},
+    seg(tabs, mb.how, h => { mb.how = h; mb.msg = ""; drawImport(); }),
+    el("label", {class:"field mb-app"}, el("span", {text:"From app"}), appSelect(mb.fileApp, v => { mb.fileApp = v || ""; }, "Read it from the bet"))));
+  const how = el("div", {class:"mb-how"});
+  if (mb.how === "shots"){
+    const input = el("input", {type:"file", accept:"image/*", multiple:"", "aria-label":"Screenshots of settled bets"});
+    input.onchange = () => readShots(input.files);
+    const drop = el("label", {class:"drop"}, input, el("strong", {text:"Upload screenshots of settled bets"}),
+      el("small", {text:"One bet per screenshot, from the app's Settled or My Bets tab. Add as many as you like. They're read on your device; the images never leave it."}));
+    drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+    drop.ondragleave = () => drop.classList.remove("over");
+    drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); readShots(e.dataTransfer.files); };
+    how.append(drop);
+  } else if (mb.how === "file"){
+    const input = el("input", {type:"file", accept:".csv,.tsv,.txt,text/csv,text/plain", "aria-label":"Bet history file"});
+    input.onchange = () => readFile(input.files[0]);
+    how.append(el("label", {class:"drop"}, input, el("strong", {text:"Upload a bet history file (CSV)"}),
+        el("small", {text:"Any CSV with a header row works: your app's downloaded history or account statement, a bet tracker's export, a spreadsheet you keep, or a My bets export from another device."})),
+      el("details", {class:"mb-help"}, el("summary", {text:"Where to get your history"}),
+        el("ul", {},
+          el("li", {text:"Most sportsbooks have a history or account statement page under Account (often called Activity, Transaction History or Bet History) where you can download or email yourself a CSV. Menus differ by app and state."}),
+          el("li", {text:"If your app has no download, screenshot your settled bets instead, or use a bet-tracking app that can export a CSV."}),
+          el("li", {text:"Excel or Numbers files: save as CSV first."}))));
+  } else if (mb.how === "paste"){
+    const ta = el("textarea", {rows:"6", placeholder:"Paste one settled bet (copied from the app or a confirmation email), or rows from a spreadsheet with a header row.", "aria-label":"Bet text"});
+    how.append(el("label", {class:"field"}, ta), el("div", {class:"actions", style:"justify-content:flex-start"}, el("button", {class:"btn primary", text:"Read it", onclick: () => readPaste(ta.value)})));
+  } else how.append(handForm());
+  host.append(how);
+  if (mb.busy) host.append(el("p", {class:"status", text:mb.busy}));
+  if (mb.msg) host.append(el("p", {class:"sub", text:mb.msg}));
+  if (mb.pending.length) host.append(reviewList());
+}
+function handForm(){
+  const f = {app: mb.fileApp || null, date: BETLOG.today(), desc: "", n: 1, odds: "", stake: "", payout: "", result: "won", bonus: false};
+  const inp = (label, key, attrs = {}) => el("label", {class:"field"}, el("span", {text:label}),
+    el("input", {...attrs, value: f[key] ?? "", oninput: e => { f[key] = e.target.value; }}));
+  const res = el("select", {"aria-label":"Result"}, ...BETLOG.RESULTS.map(r => el("option", {value:r, text:RES_LABEL[r], selected: r === f.result ? "" : false})));
+  res.onchange = () => { f.result = res.value; };
+  return el("div", {class:"mb-form"},
+    el("label", {class:"field"}, el("span", {text:"App"}), appSelect(f.app, v => { f.app = v; })),
+    inp("Date", "date", {type:"date"}),
+    el("label", {class:"field mb-wide"}, el("span", {text:"Bet (one leg a line for a parlay)"}),
+      el("textarea", {rows:"2", placeholder:"LeBron James over 25.5 points", oninput: e => { f.desc = e.target.value; }})),
+    inp("Odds", "odds", {inputmode:"text", placeholder:"-110"}),
+    inp("Stake $", "stake", {type:"number", inputmode:"decimal", step:"any", placeholder:"10"}),
+    el("label", {class:"field"}, el("span", {text:"Result"}), res),
+    inp("Paid back $ (optional)", "payout", {type:"number", inputmode:"decimal", step:"any", placeholder:"auto from odds"}),
+    el("div", {class:"actions", style:"justify-content:flex-start;align-self:end"}, el("button", {class:"btn primary", text:"Add bet", onclick: () => {
+      const legs = f.desc.split(/\n+/).map(s => s.trim()).filter(Boolean);
+      if (!legs.length || f.stake === ""){ mb.msg = "Add the bet and the stake."; drawImport(); return; }
+      const r = BETLOG.add([{app: f.app, date: f.date, legs: legs.map(text => ({text})), n: legs.length, odds: BETLOG.oddsOf(f.odds), stake: Number(f.stake),
+        payout: f.payout === "" ? null : Number(f.payout), result: f.result, src: "manual"}]);
+      mb.msg = r.added ? "Added." : "That bet is already saved."; render();
+    }})));
+}
+function reviewList(){
+  const box = el("div", {class:"mb-review"});
+  box.append(el("h3", {text:`Check ${mb.pending.length} bet${mb.pending.length === 1 ? "" : "s"} before saving`}),
+    el("p", {class:"sub", text:"Fix anything the reader got wrong. The result, stake and what it paid back are what your record and profit come from."}));
+  const shown = mb.pending.slice(0, 30);
+  const ul = el("ul", {class:"mb-list"});
+  shown.forEach((b, i) => {
+    const num = (key, label, step = "any") => el("label", {class:"cash-f"}, el("span", {text:label}),
+      el("input", {type:"number", inputmode:"decimal", step, value: b[key] ?? "", "aria-label":label, oninput: e => { b[key] = e.target.value === "" ? null : Number(e.target.value); }}));
+    const res = el("select", {"aria-label":"Result"}, ...BETLOG.RESULTS.map(r => el("option", {value:r, text:RES_LABEL[r], selected: r === b.result ? "" : false})));
+    res.onchange = () => { b.result = res.value; };
+    const odds = el("label", {class:"cash-f"}, el("span", {text:"Odds"}), el("input", {value: b.odds != null ? amerS(b.odds).replace("−", "-") : "", "aria-label":"Odds", oninput: e => { b.odds = BETLOG.oddsOf(e.target.value); }}));
+    const date = el("label", {class:"cash-f"}, el("span", {text:"Date"}), el("input", {type:"date", value:b.date, "aria-label":"Date", oninput: e => { b.date = e.target.value; }}));
+    ul.append(el("li", {class:"mb-row"},
+      el("div", {class:"mb-main"},
+        el("strong", {text: b.n > 1 ? `${b.n}-leg parlay` : "Single"}), " ", el("small", {text: b.legs.map(l => l.text || l.name).join(" · ") || b.desc || "No legs read"})),
+      el("div", {class:"cash-in"}, el("label", {class:"cash-f"}, el("span", {text:"App"}), appSelect(b.app, v => { b.app = v; })), date, odds,
+        num("stake", "Stake $"), el("label", {class:"cash-f"}, el("span", {text:"Result"}), res), num("payout", "Paid back $")),
+      el("button", {class:"x", text:"×", "aria-label":"Drop this bet", onclick: () => { mb.pending.splice(i, 1); drawImport(); }})));
+  });
+  box.append(ul);
+  if (mb.pending.length > shown.length) box.append(el("p", {class:"sub", text:`And ${mb.pending.length - shown.length} more, saved as read.`}));
+  box.append(el("div", {class:"actions", style:"justify-content:flex-start"},
+    el("button", {class:"btn primary", text:`Save ${mb.pending.length} bet${mb.pending.length === 1 ? "" : "s"}`, onclick: () => {
+      const r = BETLOG.add(mb.pending.map(b => ({...b, app: b.app || mb.fileApp || null})));
+      mb.pending = [];
+      mb.msg = `Saved ${r.added} new bet${r.added === 1 ? "" : "s"}${r.updated ? `, settled ${r.updated} that were open` : ""}${r.dup ? `, skipped ${r.dup} already saved` : ""}.`;
+      render();
+    }}),
+    el("button", {class:"btn", text:"Discard", onclick: () => { mb.pending = []; mb.msg = ""; drawImport(); }})));
+  return box;
+}
+
+/* the record: tiles, running profit, by app / sport / bet size, legs, and the list */
+function myBets(){
+  const app = $("app");
+  const all = BETLOG.list().sort((a, b) => b.date.localeCompare(a.date) || b.added.localeCompare(a.added));
+  const apps = [...new Set(all.map(b => b.app || ""))];
+  const list = all.filter(b => mbInWindow(b) && (!mb.app || (b.app || "") === mb.app));
+  const s = BETLOG.summary(list);
+  const box = panel("My bets", null);
+  box.append(el("div", {class:"bar-row", style:"justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:8px"},
+    el("p", {class:"sub", style:"margin:0", text:"Every bet you've brought in from your apps, plus tracked bets from the Props page once they settle (when they have a stake)."}),
+    el("div", {class:"bar-row"},
+      apps.length > 1 ? (() => { const sel = el("select", {class:"inline", "aria-label":"Filter by app"}, el("option", {value:"", text:"All apps"}),
+        ...apps.map(k => el("option", {value:k, text:appLabel(k || null), selected: k === mb.app ? "" : false}))); sel.onchange = () => { mb.app = sel.value; render(); }; return sel; })() : null,
+      seg(MB_WINDOWS, mb.win, w => { mb.win = w; store.set("tradescale:mybets-window", w); render(); }))));
+  if (!all.length){
+    box.append(el("p", {class:"empty", text:"No bets yet. Add some below: screenshots of settled bets, your app's history file, pasted text, or one by hand."}));
+    app.append(box, importPanel());
+    return;
+  }
+  const bk = s.exp != null ? ` (odds implied ${pct(s.exp)})` : "";
+  box.append(el("div", {class:"tiles"},
+    tile("Record", s.settled ? `${s.w}-${s.l}${s.push ? "-" + s.push : ""}` : "–", s.settled ? `${s.settled} settled${s.cash ? `, ${s.cash} cashed out` : ""}` : "nothing settled yet"),
+    tile("Profit", moneyS(s.profit), s.staked ? `on ${money2(s.staked)} staked` : "add stakes to see profit", s.settled >= 5 ? (s.profit >= 0 ? "good" : "bad") : ""),
+    tile("ROI", s.roi != null ? `${signed(s.roi * 100, 1)}%` : "–", "profit per dollar staked", s.roi != null && s.settled >= 5 ? (s.roi >= 0 ? "good" : "bad") : ""),
+    tile("Win rate", pct1(s.rate), s.rate != null ? `won and lost bets${bk}` : ""),
+    tile("Open", String(s.open), s.open ? `${money2(s.openStake)} riding` : "no open bets")));
+  const chart = lineChart(BETLOG.byDay(list), v => moneyS(v), v => (v < 0 ? "−$" : "$") + Math.abs(Math.round(v)), (n, run) => `Running profit, ${moneyS(run)} after ${n} days`);
+  if (chart) box.append(el("h3", {text:"Running profit"}), chart);
+  app.append(box);
+  // where it's coming from
+  const rows = gs => gs.map(g => [g.label, `${g.w}-${g.l}${g.push ? "-" + g.push : ""}`, pct1(g.rate), money2(g.staked), moneyS(g.profit), g.roi != null ? `${signed(g.roi * 100, 1)}%` : "–", String(g.open)]);
+  const head = k => [k, "Record", "Win rate", "Staked", "Profit", "ROI", "Open"];
+  const byApp = BETLOG.groupBy(list, b => b.app || "").map(g => ({...g, label: appLabel(g.k || null)}));
+  const bySize = BETLOG.groupBy(list, b => BETLOG.legsBucket(b.n)).map(g => ({...g, label: g.k}));
+  const bySport = BETLOG.groupBy(list, b => b.sport || "").map(g => ({...g, label: g.k ? NAME[g.k] || g.k : "Mixed or unknown"}));
+  const parts = el("section", {class:"panel"}, el("h2", {text:"Where you win and lose"}));
+  if (byApp.length > 1 || !mb.app) parts.append(el("h3", {text:"By app"}), table(head("App"), rows(byApp)));
+  parts.append(el("h3", {text:"Singles and parlays"}), table(head("Bet"), rows(bySize)));
+  if (bySport.length > 1 || (bySport[0] && bySport[0].k)) parts.append(el("h3", {text:"By sport"}), table(head("Sport"), rows(bySport)));
+  // the site's picks: bets whose every leg was a side the site picked, against the rest
+  const follow = list.filter(followsSite), other = list.filter(b => !followsSite(b));
+  if (follow.length){
+    const f = BETLOG.summary(follow), o = BETLOG.summary(other);
+    parts.append(el("h3", {text:"Bets that followed the site's picks"}),
+      el("p", {class:"sub", text:"Bets where every leg is a player and side the Props page picked that day (at any line), against all your other bets."}),
+      table(["", "Bets", "Record", "Profit", "ROI"], [["Followed the picks", String(follow.length), `${f.w}-${f.l}`, moneyS(f.profit), f.roi != null ? `${signed(f.roi * 100, 1)}%` : "–"],
+        ["Everything else", String(other.length), `${o.w}-${o.l}`, moneyS(o.profit), o.roi != null ? `${signed(o.roi * 100, 1)}%` : "–"]]));
+  }
+  app.append(parts);
+  // legs: which kinds of picks hit, from bets that say so (won bets, singles, tracked legs) and the site's own grading
+  const legs = list.filter(b => b.result !== "open" || b.legs.some(l => l.res)).flatMap(b => b.legs.map(l => ({l, b, r: legResult(l, b)}))).filter(x => x.r === "W" || x.r === "L");
+  if (legs.length >= 3){
+    const lab = l => l.key ? `${NAME[l.sport] ? NAME[l.sport] + " " : ""}${((LABEL[l.sport] || {})[l.key]) || l.key}` : l.market ? `${NAME[l.sport] || ""} ${MARKET[l.market] || l.market}`.trim() : null;
+    const g = {};
+    legs.forEach(x => { const k = lab(x.l); if (!k) return; (g[k] = g[k] || []).push(x); });
+    const rws = Object.entries(g).map(([k, xs]) => ({k, n: xs.length, w: xs.filter(x => x.r === "W").length, o: xs.filter(x => (x.l.side || "over") === "over")}))
+      .sort((a, b) => b.n - a.n).slice(0, 12);
+    if (rws.length) app.append(panel("Which picks hit", "Legs graded from your bets (every leg of a won parlay hit; a lost single missed) and, for parlays that lost, from the box scores the site grades its own picks with. Legs the reader couldn't place aren't counted.",
+      el("div", {class:"an-bars"}, ...rws.map(r => bullet(r.k, r.w / r.n, BREAK_EVEN, `${r.w} of ${r.n} hit`, "Tick: 52.4%, what a -110 leg needs")))));
+  }
+  app.append(betList(list));
+  app.append(importPanel());
+}
+function betList(list){
+  const box = panel("Your bets", null);
+  const shown = list.filter(b => !mb.res || b.result === mb.res);
+  const resSel = el("select", {class:"inline", "aria-label":"Filter by result"}, el("option", {value:"", text:"Every result"}),
+    ...BETLOG.RESULTS.map(r => el("option", {value:r, text:RES_LABEL[r], selected: r === mb.res ? "" : false})));
+  resSel.onchange = () => { mb.res = resSel.value; mb.show = 25; render(); };
+  box.append(el("div", {class:"bar-row", style:"justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px"},
+    el("p", {class:"sub", style:"margin:0", text:`${shown.length} bet${shown.length === 1 ? "" : "s"}, newest first. Change a result here when an open bet settles.`}),
+    el("div", {class:"bar-row"}, resSel,
+      el("button", {class:"btn small", text:"Export CSV", onclick: () => {
+        const blob = new Blob([BETLOG.toCSV(BETLOG.list())], {type:"text/csv"}), a = el("a", {href: URL.createObjectURL(blob), download:`my-bets-${BETLOG.today()}.csv`});
+        document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+      }}),
+      el("button", {class:"btn small", text: mb.wipe ? "Tap again to delete every bet" : "Delete all", onclick: () => {
+        if (!mb.wipe){ mb.wipe = true; render(); setTimeout(() => { if (mb.wipe){ mb.wipe = false; render(); } }, 4000); return; }
+        mb.wipe = false; BETLOG.clear(); render();
+      }}))));
+  const ul = el("ul", {class:"mb-list"});
+  shown.slice(0, mb.show).forEach(b => {
+    const p = BETLOG.profit(b);
+    const res = el("select", {"aria-label":"Result"}, ...BETLOG.RESULTS.map(r => el("option", {value:r, text:RES_LABEL[r], selected: r === b.result ? "" : false})));
+    res.onchange = () => { BETLOG.update(b.id, {result: res.value, payout: null}); render(); };
+    const legsUl = b.legs.length > 1 ? el("ul", {class:"plegs"}, ...b.legs.map(l => {
+      const r = legResult(l, b);
+      return el("li", {class: r === "W" ? "r-won" : r === "L" ? "r-lost" : ""}, el("span", {class:"ic", text: r === "W" ? "✓" : r === "L" ? "✕" : r === "P" ? "=" : "○"}), el("span", {class:"pl-txt", text:l.text || l.name}));
+    })) : null;
+    ul.append(el("li", {class:`mb-row res-${b.result}`},
+      el("div", {class:"mb-main"},
+        el("div", {class:"mb-top"}, el("strong", {text: b.n > 1 ? `${b.n}-leg parlay` : b.legs[0] ? b.legs[0].text || b.legs[0].name : b.desc}),
+          el("span", {class:"tag", text: appLabel(b.app)}), b.bonus ? el("span", {class:"tag", text:"Bonus bet"}) : null),
+        el("small", {text:`${fmtDate(b.date)}${b.odds != null ? `, ${amerS(b.odds)}` : ""}${b.stake != null ? `, ${money2(b.stake)} staked` : ""}${b.result !== "open" && BETLOG.returned(b) != null ? `, paid back ${money2(BETLOG.returned(b))}` : ""}`}),
+        legsUl),
+      el("div", {class:"mb-res"}, el("b", {class: p > 0 ? "pos" : p < 0 ? "neg" : "", text: b.result === "open" ? "Open" : moneyS(p)}), res),
+      el("button", {class:"x", text:"×", "aria-label":"Delete this bet", onclick: () => { BETLOG.remove(b.id); render(); }})));
+  });
+  box.append(ul);
+  if (shown.length > mb.show) box.append(el("div", {class:"actions", style:"justify-content:flex-start"}, el("button", {class:"btn", text:`Show more (${shown.length - mb.show} left)`, onclick: () => { mb.show += 50; render(); }})));
+  box.append(el("p", {class:"why", text:"Saved in this browser only. Use Export CSV to back them up or move them to another device (upload the file there as a History file)."}));
+  return box;
+}
+// a short "your bets" panel on the all-sports overview
+function myBetsTeaser(){
+  const all = BETLOG.list(); if (!all.length) return null;
+  const s = BETLOG.summary(all);
+  return panel("My bets", "Your own bets, from your apps' history and the Props tracker.",
+    el("div", {class:"tiles"}, tile("Record", s.settled ? `${s.w}-${s.l}` : "–", `${s.settled} settled`), tile("Profit", moneyS(s.profit), s.staked ? `on ${money2(s.staked)}` : "", s.settled >= 5 ? (s.profit >= 0 ? "good" : "bad") : ""),
+      tile("ROI", s.roi != null ? `${signed(s.roi * 100, 1)}%` : "–", "per dollar staked"), tile("Open", String(s.open), "")),
+    el("div", {class:"actions", style:"justify-content:flex-start"}, el("button", {class:"btn", text:"See all my bets", onclick: () => go("mine")})));
+}
+
 /* ---------- boot ---------- */
 function renderSports(){
   const nav = $("sports"); nav.innerHTML = "";
-  SPORTS.forEach(([id, label]) => nav.append(el("button", {text:label, "data-sport":id, "aria-pressed": String(sport === id), onclick: () => go(id)})));
+  [["mine","My bets"], ...SPORTS].forEach(([id, label]) => nav.append(el("button", {text:label, "data-sport":id, "aria-pressed": String(sport === id), onclick: () => go(id)})));
 }
 function go(sp){
   sport = sp; gameDays = 3; store.set("tradescale:analytics-sport", sp);
@@ -400,11 +763,12 @@ function go(sp){
 function render(){
   renderSports();
   $("app").innerHTML = "";
-  if (sport === "all") overview(); else sportView(sport);
+  if (sport === "mine") myBets(); else if (sport === "all") overview(); else sportView(sport);
 }
 (async () => {
   const h = new URLSearchParams(location.hash.slice(1)).get("sp");
-  sport = NAME[h] ? h : (NAME[store.get("tradescale:analytics-sport")] ? store.get("tradescale:analytics-sport") : "all");
+  const known = x => NAME[x] || x === "mine";
+  sport = known(h) ? h : (known(store.get("tradescale:analytics-sport")) ? store.get("tradescale:analytics-sport") : "all");
   const w = store.get("tradescale:analytics-window"); if (WINDOWS.some(x => x[0] === w)) win = w;
   try { A = await getJSON("data/analytics.json"); }
   catch(e){ A = {picks:[], parlays:[], models:{}, college:{}}; }
