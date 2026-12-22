@@ -780,15 +780,17 @@ function buildParlays(cands, k, n, gameOf, whoOf = () => null, fits = null, scor
 /* ---------- Bet to a goal: how much you put in, how much you want back ---------- */
 // You type your bet and the payout you want; the page finds the legs most likely to hit together whose prices
 // multiply to at least that payout. Real prices come from your app (or the best app) where it has posted the bet.
-let goal = (() => { const g = store.get("tradescale:goal") || {}; return {stake: +g.stake > 0 ? +g.stake : 10, back: +g.back > 0 ? +g.back : 100}; })();
+let goal = (() => { const g = store.get("tradescale:goal") || {}; return {stake: +g.stake > 0 ? +g.stake : 10, back: +g.back > 0 ? +g.back : 100,
+  legs: +g.legs >= 1 && +g.legs <= MAX_LEGS ? Math.round(+g.legs) : 0}; })();   // legs 0: any number, the likeliest way there
 const saveGoal = () => store.set("tradescale:goal", goal);
 // pick'em apps pay a fixed multiple by how many picks (all must hit): the usual Power Play table. Apps and states vary.
 const PICKEM_PAY = {2: 3, 3: 6, 4: 10, 5: 20, 6: 37.5};
 const EST_PRICE = -115;   // a prop no app has priced today: about what books charge at a main line
 // the likeliest set of items whose decimal prices multiply to at least target, at most one per group and maxLegs in all.
 // items: [{p, dec}]. A knapsack over log-prices (in hundredths, rounded down so the real payout never falls short).
-function goalParlay(items, target, groupOf, maxLegs = MAX_LEGS){
-  const U = Math.max(1, Math.ceil(Math.log(target) * 100)), W = U + 1, L = maxLegs, NEG = -Infinity;
+// exact, when given, is the number of legs you asked for: the likeliest set of exactly that many.
+function goalParlay(items, target, groupOf, maxLegs = MAX_LEGS, exact = 0){
+  const U = Math.max(1, Math.ceil(Math.log(target) * 100)), W = U + 1, L = exact || maxLegs, NEG = -Infinity;
   const byGroup = new Map();
   items.forEach(it => { if (!(it.dec > 1 && it.p > 0)) return; const g = groupOf(it); if (!byGroup.has(g)) byGroup.set(g, []); byGroup.get(g).push(it); });
   const groups = [...byGroup.values()];
@@ -808,7 +810,7 @@ function goalParlay(items, target, groupOf, maxLegs = MAX_LEGS){
     pick.push(ch); prev.push(pv); dp = nd;
   }
   let bl = -1, best = NEG;
-  for (let l = 1; l <= L; l++) if (dp[l * W + U] > best + 1e-12){ best = dp[l * W + U]; bl = l; }
+  for (let l = exact || 1; l <= L; l++) if (dp[l * W + U] > best + 1e-12){ best = dp[l * W + U]; bl = l; }
   if (bl < 0) return null;
   const legs = [];
   for (let gi = groups.length - 1, l = bl, v = U; gi >= 0 && l > 0; gi--){
@@ -855,16 +857,30 @@ function goalPanel(opts, redraw){
     return input;
   };
   const target = goal.back / goal.stake;
+  const pe = myApp && DFS.has(myApp), want = goal.legs;
+  // how many legs: any number (the likeliest way to the payout) or exactly the number you pick
+  const legSel = el("select", {class:"inline", "aria-label":"Number of legs"});
+  legSel.append(el("option", {value:"0", text:"Any number", selected: !want ? "" : false}));
+  for (let n = 1; n <= MAX_LEGS; n++) legSel.append(el("option", {value:String(n), text:`${n} leg${n > 1 ? "s" : ""}`, selected: want === n ? "" : false}));
+  legSel.onchange = () => { goal.legs = +legSel.value; saveGoal(); redraw(); };
   box.append(el("div", {class:"bar-row pick-head"}, el("h3", {text:"Bet to a goal"})),
     el("div", {class:"goal-in"},
       el("label", {class:"field"}, el("span", {text:"I'll bet $"}), num(goal.stake, "Your bet in dollars", "stake")),
       el("label", {class:"field"}, el("span", {text:"I want back $"}), num(goal.back, "The total you want back, in dollars", "back")),
+      el("label", {class:"field"}, el("span", {text:"Legs"}), legSel),
       el("small", {text: target > 1 ? `That needs odds of ${decToAmer(target)} (${fmt1(target)}x).` : "The amount back has to be more than the bet."})));
   if (target <= 1.01) return box;
-  const pe = myApp && DFS.has(myApp);
   let res = null, loose = false;
-  if (pe){        // pick'em: a fixed payout for N picks, so take the fewest picks that pay enough, likeliest first
-    const n = Object.keys(PICKEM_PAY).map(Number).find(k => PICKEM_PAY[k] >= target);
+  if (pe){        // pick'em: a fixed payout for N picks, so take the fewest picks that pay enough (or the number you picked), likeliest first
+    if (want && !PICKEM_PAY[want]){
+      box.append(el("p", {class:"sub", text:`${bookName(myApp)} entries take 2 to 6 picks, so ${want} leg${want > 1 ? "s" : ""} can't be one entry there. Pick 2 to 6 legs, or Any number.`}));
+      return box;
+    }
+    if (want && PICKEM_PAY[want] < target){
+      box.append(el("p", {class:"sub", text:`A ${want}-pick ${bookName(myApp)} entry pays about ${PICKEM_PAY[want]}x, so $${goal.stake} gets back about ${money0(goal.stake * PICKEM_PAY[want])}, short of ${money0(goal.back)}. Add legs, or lower the amount you want back.`}));
+      return box;
+    }
+    const n = want || Object.keys(PICKEM_PAY).map(Number).find(k => PICKEM_PAY[k] >= target);
     const on = opts.items.filter(it => it.c.app);
     if (n){
       const pl = buildParlays(on, n, 1, opts.groupOf, it => it.c.pid, null, it => it.p)[0];
@@ -876,12 +892,15 @@ function goalPanel(opts, redraw){
       return box;
     }
   } else {
-    res = goalParlay(opts.items, target, opts.groupOf);
-    if (!res && opts.looseGroup){ res = goalParlay(opts.items, target, opts.looseGroup); loose = !!res; }
+    res = goalParlay(opts.items, target, opts.groupOf, MAX_LEGS, want);
+    if (!res && opts.looseGroup){ res = goalParlay(opts.items, target, opts.looseGroup, MAX_LEGS, want); loose = !!res; }
     if (!res){
-      const most = goalMax(opts.items, opts.looseGroup || opts.groupOf);
-      box.append(el("p", {class:"sub", text: opts.items.length ? `Today's picks can't reach that: the most they pay together is about ${decToAmer(most)}, so a $${goal.stake} bet gets back about ${money0(goal.stake * most)}. Lower the amount you want back, or add a day above.`
-        : "No priced picks to build from yet."}));
+      const most = goalMax(opts.items, opts.looseGroup || opts.groupOf, want || MAX_LEGS);
+      const groups = new Set(opts.items.map(opts.looseGroup || opts.groupOf)).size;
+      box.append(el("p", {class:"sub", text: !opts.items.length ? "No priced picks to build from yet."
+        : want && want > groups ? `Today's picks give at most ${groups} leg${groups === 1 ? "" : "s"} here, so ${want} legs can't be built. Pick fewer legs, or add a day above.`
+        : want ? `${want} leg${want > 1 ? "s" : ""} can't reach that today: the most ${want} of these picks pay together is about ${decToAmer(most)}, so a $${goal.stake} bet gets back about ${money0(goal.stake * most)}. Add legs, pick Any number, or lower the amount you want back.`
+        : `Today's picks can't reach that: the most they pay together is about ${decToAmer(most)}, so a $${goal.stake} bet gets back about ${money0(goal.stake * most)}. Lower the amount you want back, or add a day above.`}));
       return box;
     }
   }
@@ -901,7 +920,9 @@ function goalPanel(opts, redraw){
   const notes = [];
   if (pe) notes.push(`${bookName(myApp)} entries pay a set multiple by number of picks; ${fmt1(res.dec)}x is the usual ${legs.length}-pick Power Play, but it varies by state and line, so check the app.`);
   if (est) notes.push(`${est === legs.length ? "No app has" : `${est} of the legs ${est === 1 ? "has" : "have"} no`} posted price today, so ${est === 1 ? "its price is" : "those prices are"} estimated (marked ~). The real payout may differ.`);
-  notes.push(`Longer odds mean more legs or riskier ones: the likeliest way to reach ${decToAmer(target)} is shown. Lines move, so check each price before you bet.`);
+  notes.push(want ? `With ${want} leg${want > 1 ? "s" : ""}, reaching ${decToAmer(target)} takes legs that pay ${fmt1(Math.pow(target, 1 / want))}x each on average, so the fewer legs you pick, the riskier each one gets: the likeliest ${want}-leg way there is shown.`
+    : `Longer odds mean more legs or riskier ones: the likeliest way to reach ${decToAmer(target)} is shown.`);
+  notes.push("Lines move, so check each price before you bet.");
   box.append(el("p", {class:"sub", text: notes.join(" ")}));
   return box;
 }
@@ -2221,17 +2242,100 @@ async function readScreenshot(file){
   }
 }
 
+/* ---------- Build your own bet: pick how many legs, fill each one yourself, or let the model fill the rest ---------- */
+let customLegs = Math.min(MAX_LEGS, Math.max(1, Math.round(+store.get("tradescale:custom-legs") || 3)));
+const setCustomLegs = n => { customLegs = Math.min(MAX_LEGS, Math.max(1, slip.legs.length, Math.round(n) || 1)); store.set("tradescale:custom-legs", customLegs); renderSlip(); };
+function customLegPicker(){
+  const lo = Math.max(1, slip.legs.length), shown = Math.max(customLegs, lo);
+  const input = el("input", {type:"number", min:String(lo), max:String(MAX_LEGS), value:String(shown), inputmode:"numeric", "aria-label":"Legs in your bet"});
+  input.onchange = () => setCustomLegs(+input.value);
+  return el("div", {class:"legs-pick"}, el("span", {text:"Legs"}),
+    el("button", {class:"btn tiny", text:"\u2212", "aria-label":"One fewer leg", disabled: shown <= lo ? "" : false, onclick: () => setCustomLegs(shown - 1)}),
+    input,
+    el("button", {class:"btn tiny", text:"+", "aria-label":"One more leg", disabled: shown >= MAX_LEGS ? "" : false, onclick: () => setCustomLegs(shown + 1)}));
+}
+// the model's likeliest legs for the sport you're on, skipping players and games already in the bet where it can
+async function fillLegs(n){
+  const sp = sport;
+  slip.busy = `Picking the model's ${n} likeliest leg${n === 1 ? "" : "s"}...`; slip.msg = ""; renderSlip();
+  let add = [];
+  try {
+    await loadOdds();
+    if (isGameSport(sp)){
+      // college: game lines only. A spread or total against a real line first, then winners; a game gives at most a side and a total
+      const d = await loadGames(sp);
+      const mine = slip.legs.filter(l => l.kind === "team" && l.sport === sp && l.gameKey);
+      const used = new Map(); mine.forEach(l => { const id = l.gameKey.split(":")[1]; if (!used.has(id)) used.set(id, []); used.get(id).push(l.market === "total" ? "total" : "side"); });
+      const all = d.games.filter(g => !g.start || new Date(g.start).getTime() > Date.now()).flatMap(g => gameBets(d, g))
+        .map(b => { const o = appGame(d, sp, b); return o ? {...b, line: o.line != null ? o.line : b.line, p: o.p, odds: o.price, book: true, app: o} : b; })
+        .filter(b => b.p > 0.5);
+      const score = b => appFirst(b) + ((b.market !== "ml" && b.book) ? 1 : 0);
+      all.sort((a, b) => score(b) - score(a));
+      const kind = b => b.market === "total" ? "total" : "side";
+      for (const pass of [0, 1]) for (const b of all){
+        if (add.length >= n) break;
+        const k = used.get(b.g.id) || [];
+        if (pass === 0 ? k.length : (k.length >= 2 || k.includes(kind(b)))) continue;
+        add.push(b); used.set(b.g.id, [...k, kind(b)]);
+      }
+      add = add.map(b => betLeg(d, sp, b));
+    } else {
+      const data = await loadBest(), b = data && data.sports && data.sports[sp];
+      if (!b){ slip.busy = ""; slip.msg = `The model has no picks for ${sportLabel(sp)} right now, so add those legs yourself.`; renderSlip(); return; }
+      const days = b.days || [], def = days.filter(x => x.slate).map(x => x.date);
+      const chosen = days.length ? chosenDays(sp, days.map(x => x.date), def.length ? def : [days[0].date]) : [];
+      const raw = days.length ? days.filter(x => chosen.includes(x.date)).flatMap(x => x.picks) : b.picks;
+      let pool = appProps(sp, raw.filter(c => !started(c)));
+      // same rule as the best bets: only legs an app has posted (yours if picked), unless you turned that off
+      if (onlyPlaceable && (LINE_SPORTS.has(sp) || pool.some(c => placeable(sp, c)))) pool = pool.filter(c => placeable(sp, c));
+      const gameOf = c => [c.team, c.opp].sort().join("-") + c.date;
+      const mine = slip.legs.filter(l => l.sport === sp && !l.kind && !l.unsupported);
+      const who = new Set(mine.map(l => l.pid)), games = new Set(mine.map(l => l.gameKey).filter(Boolean));
+      const sorted = [...pool].sort((x, y) => appFirst(y) - appFirst(x));
+      for (const pass of [0, 1]) for (const c of sorted){
+        if (add.length >= n) break;
+        if (who.has(c.pid) || (pass === 0 && games.has(gameOf(c)))) continue;
+        if (c.key === "win" && add.some(l => l.key === "win" && gameOf(l) === gameOf(c))) continue;   // never both fighters to win
+        add.push(c); who.add(c.pid); games.add(gameOf(c));
+      }
+      add = add.map(c => ({sport: sp, pid: c.pid, name: c.name, team: c.team, key: c.key, line: c.line, side: c.side, sure: true}));
+    }
+  } catch(e){ add = []; }
+  if (!add.length){ slip.busy = ""; slip.msg = `No more ${sportLabel(sp)} picks to add${onlyPlaceable && !isGameSport(sp) ? " that an app has posted" : ""}. Add the rest yourself, or switch sports above and fill again.`; renderSlip(); return; }
+  slip.legs.push(...add);
+  slip.busy = "Modeling each leg..."; renderSlip();
+  await Promise.all(add.map(modelLeg));
+  slip.busy = "";
+  if (add.length < n) slip.msg = `The model only had ${add.length} more ${sportLabel(sp)} pick${add.length === 1 ? "" : "s"} to add. Fill the rest yourself or from another sport.`;
+  renderSlip();
+}
+function emptySlots(){
+  const open = Math.max(0, customLegs - slip.legs.length);
+  if (!open) return null;
+  const box = el("div", {class:"slots"});
+  for (let i = 0; i < open; i++){
+    const n = slip.legs.length + i + 1;
+    const inp = el("input", {type:"text", class:"add-leg slot", placeholder:`Leg ${n}: type a prop or team bet, e.g. ${i % 2 ? "Chiefs -3.5" : "McDavid over 3.5 shots"}`, "aria-label":`Leg ${n}`});
+    inp.onkeydown = e => { if (e.key === "Enter" && inp.value.trim()){ const v = inp.value; inp.value = ""; readSlipText(v); } };
+    box.append(inp);
+  }
+  box.append(el("div", {class:"actions", style:"justify-content:flex-start;margin-top:8px"},
+    el("button", {class:"btn", text:`Fill ${open === 1 ? "the empty leg" : `the ${open} empty legs`} with the model's best ${sportLabel(sport)} picks`, disabled: slip.busy ? "" : false, onclick: () => fillLegs(open)})));
+  return box;
+}
+
 const parlayChance = legs => legs.reduce((p, l) => p * (l.unsupported ? (l.p != null ? l.p : 1) : (l.p != null ? l.p : 1)), 1);
 function renderSlip(){
   const host = $("slip"); if (!host) return;
   host.innerHTML = "";
   if (!slip.open){
     host.append(el("div", {class:"bar-row", style:"justify-content:space-between"},
-      el("div", {}, el("h2", {text:"Check a bet slip", style:"margin:0"}), el("p", {class:"sub", style:"margin:4px 0 0", text:"Upload a screenshot from DraftKings, FanDuel, or any book, or paste the legs. You'll get each leg's chance and the parlay's."})),
-      el("button", {class:"btn primary", text:"Check a slip", onclick: () => { slip.open = true; renderSlip(); }})));
+      el("div", {}, el("h2", {text:"Build or check a bet", style:"margin:0"}), el("p", {class:"sub", style:"margin:4px 0 0", text:"Pick how many legs you want and fill them yourself, let the model fill the rest, or upload a slip from DraftKings, FanDuel, or any book. You'll get each leg's chance and the parlay's."})),
+      el("span", {class:"goal-btns"}, el("button", {class:"btn primary", text:"Build a bet", onclick: () => { slip.open = true; renderSlip(); }}),
+        el("button", {class:"btn", text:"Check a slip", onclick: () => { slip.open = true; renderSlip(); }}))));
     return;
   }
-  host.append(el("div", {class:"bar-row", style:"justify-content:space-between"}, el("h2", {text:"Check a bet slip", style:"margin:0"}),
+  host.append(el("div", {class:"bar-row", style:"justify-content:space-between"}, el("h2", {text:"Build or check a bet", style:"margin:0"}),
     el("button", {class:"btn", text:"Close", onclick: () => { slip = {open:false, legs:[], odds:null, stake:null, bonus:false, busy:"", idx: slip.idx}; renderSlip(); }})));
 
   // inputs
@@ -2244,9 +2348,10 @@ function renderSlip(){
   const ta = el("textarea", {class:"slip-ta", placeholder:"Or paste the slip, or type legs, one per line:\nJosh Allen over 249.5 passing yards\nJames Cook anytime TD\nNikola Jokic 25+ points", "aria-label":"Bet slip text"});
   const go = el("button", {class:"btn primary", text:"Read these legs", onclick: () => { if (ta.value.trim()) readSlipText(ta.value); }});
   host.append(el("div", {class:"slip-in"}, drop, el("div", {class:"slip-paste"}, ta, el("div", {class:"actions", style:"justify-content:flex-start;margin-top:8px"}, go))));
+  host.append(el("div", {class:"bar-row pick-head"}, el("h3", {text:"Your bet"}), customLegPicker()));
   if (slip.busy) host.append(el("p", {class:"sub", text:slip.busy}));
   if (slip.msg) host.append(el("p", {class:"err", text:slip.msg}));
-  if (!slip.legs.length) return;
+  if (!slip.legs.length){ const sl = emptySlots(); if (sl) host.append(sl); return; }
 
   // legs
   const ul = el("ul", {class:"legs"});
@@ -2281,10 +2386,14 @@ function renderSlip(){
   });
   host.append(ul);
 
-  // add a leg by typing
-  const add = el("input", {type:"text", class:"add-leg", placeholder:"Add a leg: e.g. McDavid over 3.5 shots", "aria-label":"Add a leg"});
-  add.onkeydown = e => { if (e.key === "Enter" && add.value.trim()){ const v = add.value; add.value = ""; readSlipText(v); } };
-  host.append(add);
+  // the legs still to fill (you set how many above), or one more line to add a leg by typing
+  const slots = emptySlots();
+  if (slots) host.append(slots);
+  else {
+    const add = el("input", {type:"text", class:"add-leg", placeholder:"Add a leg: e.g. McDavid over 3.5 shots", "aria-label":"Add a leg"});
+    add.onkeydown = e => { if (e.key === "Enter" && add.value.trim()){ const v = add.value; add.value = ""; readSlipText(v); } };
+    host.append(add);
+  }
 
   // the parlay
   const modeled = slip.legs.filter(l => l.p != null);
